@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="SHOTTO.GG Favicon">
+  <defs>
+    <clipPath id="fav-dot-clip">
+      <circle cx="32.0" cy="32.0" r="3.4"/>
+    </clipPath>
+  </defs>
+
+  <!-- Obsidian Midnight Rounded Badge -->
+  <rect width="64" height="64" rx="14" fill="#0a0e17"/>
+
+  <g transform="translate(32.0 32.0) scale(1.000) translate(-32.0 -32.0)">
+    <!-- Left Half Outer Scope Ring (Electric Cyan) -->
+    <path d="M 27.52 50.67 A 19.20 19.20 0 0 1 13.33 36.48 M 13.33 27.52 A 19.20 19.20 0 0 1 27.52 13.33" fill="none" stroke="#1ac8ed" stroke-width="4.4" stroke-linecap="butt"/>
+    <!-- Right Half Outer Scope Ring (Flame Orange) -->
+    <path d="M 36.48 13.33 A 19.20 19.20 0 0 1 50.67 27.52 M 50.67 36.48 A 19.20 19.20 0 0 1 36.48 50.67" fill="none" stroke="#ef6714" stroke-width="4.4" stroke-linecap="butt"/>
+    <!-- Inner Precision Segmented Scope Ring (Pure White) -->
+    <path d="M 44.78 35.31 A 13.20 13.20 0 0 1 35.31 44.78 M 28.69 44.78 A 13.20 13.20 0 0 1 19.22 35.31 M 19.22 28.69 A 13.20 13.20 0 0 1 28.69 19.22 M 35.31 19.22 A 13.20 13.20 0 0 1 44.78 28.69" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="butt"/>
+
+    <!-- Inner Precision White Hairline Needles -->
+    <g fill="#ffffff">
+      <rect x="31.30" y="23.50" width="1.40" height="3.30" rx="2"/>
+      <rect x="31.30" y="37.20" width="1.40" height="3.30" rx="2"/>
+      <rect x="23.50" y="31.30" width="3.30" height="1.40" rx="2"/>
+      <rect x="37.20" y="31.30" width="3.30" height="1.40" rx="2"/>
+    </g>
+
+    <!-- Cardinal Crosshair Bars: Top & Left Cyan, Bottom & Right Orange -->
+    <g fill="#1ac8ed">
+      <rect x="30.40" y="7.00" width="3.20" height="16.80" rx="2.5"/>
+      <rect x="7.00" y="30.40" width="16.80" height="3.20" rx="2.5"/>
+    </g>
+    <g fill="#ef6714">
+      <rect x="30.40" y="40.20" width="3.20" height="16.80" rx="2.5"/>
+      <rect x="40.20" y="30.40" width="16.80" height="3.20" rx="2.5"/>
+    </g>
+
+    <!-- Signature Split Cyan/Orange Target Core Dot -->
+    <g clip-path="url(#fav-dot-clip)">
+      <circle cx="32.0" cy="32.0" r="4.4" fill="#ef6714"/>
+      <circle cx="30.78" cy="32.0" r="3.4" fill="#1ac8ed"/>
+    </g>
+  </g>
+</svg>

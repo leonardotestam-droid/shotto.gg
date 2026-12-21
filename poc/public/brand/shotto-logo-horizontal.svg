@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 144" width="780" height="144" role="img" aria-label="SHOTTO.GG Official Logo">
+  <defs>
+    <clipPath id="dot-clip">
+      <circle cx="634.5" cy="113.5" r="7.2"/>
+    </clipPath>
+  </defs>
+  <!-- Primary Geometric Wordmark: S H [O-Cyan] T T [O-Orange] . GG -->
+  <g fill="#ffffff">
+    <!-- S -->
+    <path d="M 96.5 23 L 85.2 42.2 H 44.5 C 38.2 42.2 35.6 46.0 35.6 51.0 C 35.6 56.2 38.4 59.8 44.8 59.8 H 68.5 C 89.2 59.8 101.0 71.2 101.0 90.0 C 101.0 109.2 88.2 121.0 67.2 121.0 H 16.0 L 27.3 101.8 H 66.8 C 75.8 101.8 80.5 97.4 80.5 90.4 C 80.5 83.4 75.8 79.4 66.8 79.4 H 44.8 C 25.0 79.4 15.2 68.4 15.2 51.2 C 15.2 33.4 26.8 23.0 46.2 23.0 Z"/>
+    <!-- H -->
+    <path d="M 115 23 H 136.2 V 62.5 H 180.8 V 23 H 202 V 121 H 180.8 V 81.5 H 136.2 V 121 H 115 Z"/>
+    <!-- T1 -->
+    <path d="M 334 23 H 416 V 42 H 385.6 V 121 H 364.4 V 42 H 334 Z"/>
+    <!-- T2 -->
+    <path d="M 426 23 H 508 V 42 H 477.6 V 121 H 456.4 V 42 H 426 Z"/>
+  </g>
+
+  <!-- First O: Electric Cyan Precision Crosshair -->
+    <g>
+      <!-- Outer Segmented Scope Ring -->
+      <path d="M 321.22 80.77 A 49.50 49.50 0 0 1 281.27 120.72 M 263.73 120.72 A 49.50 49.50 0 0 1 223.78 80.77 M 223.78 63.23 A 49.50 49.50 0 0 1 263.73 23.28 M 281.27 23.28 A 49.50 49.50 0 0 1 321.22 63.23" fill="none" stroke="#1ac8ed" stroke-width="8.40" stroke-linecap="butt"/>
+      <!-- Inner Fine Segmented Scope Ring -->
+      <path d="M 308.60 79.15 A 36.80 36.80 0 0 1 279.65 108.10 M 265.35 108.10 A 36.80 36.80 0 0 1 236.40 79.15 M 236.40 64.85 A 36.80 36.80 0 0 1 265.35 35.90 M 279.65 35.90 A 36.80 36.80 0 0 1 308.60 64.85" fill="none" stroke="#ffffff" stroke-width="3.80" stroke-linecap="butt"/>
+      <!-- Inner Precision White Hairline Needles -->
+      <g fill="#ffffff">
+        <rect x="271.30" y="48.60" width="2.40" height="8.90" rx="0.6"/>
+        <rect x="271.30" y="86.50" width="2.40" height="8.90" rx="0.6"/>
+        <rect x="249.10" y="70.80" width="8.90" height="2.40" rx="0.6"/>
+        <rect x="287.00" y="70.80" width="8.90" height="2.40" rx="0.6"/>
+      </g>
+      <!-- 4 Protruding Cardinal Crosshair Bars -->
+      <g fill="#1ac8ed">
+        <rect x="269.90" y="11.50" width="5.20" height="37.70" rx="0.8"/>
+        <rect x="269.90" y="94.80" width="5.20" height="37.70" rx="0.8"/>
+        <rect x="212.00" y="69.40" width="37.70" height="5.20" rx="0.8"/>
+        <rect x="295.30" y="69.40" width="37.70" height="5.20" rx="0.8"/>
+      </g>
+      <!-- Center Target Lock Dot -->
+      <circle cx="272.50" cy="72.00" r="6.60" fill="#1ac8ed"/>
+    </g>
+
+  <!-- Second O: Flame Orange Precision Crosshair -->
+    <g>
+      <!-- Outer Segmented Scope Ring -->
+      <path d="M 617.22 80.77 A 49.50 49.50 0 0 1 577.27 120.72 M 559.73 120.72 A 49.50 49.50 0 0 1 519.78 80.77 M 519.78 63.23 A 49.50 49.50 0 0 1 559.73 23.28 M 577.27 23.28 A 49.50 49.50 0 0 1 617.22 63.23" fill="none" stroke="#ef6714" stroke-width="8.40" stroke-linecap="butt"/>
+      <!-- Inner Fine Segmented Scope Ring -->
+      <path d="M 604.60 79.15 A 36.80 36.80 0 0 1 575.65 108.10 M 561.35 108.10 A 36.80 36.80 0 0 1 532.40 79.15 M 532.40 64.85 A 36.80 36.80 0 0 1 561.35 35.90 M 575.65 35.90 A 36.80 36.80 0 0 1 604.60 64.85" fill="none" stroke="#ffffff" stroke-width="3.80" stroke-linecap="butt"/>
+      <!-- Inner Precision White Hairline Needles -->
+      <g fill="#ffffff">
+        <rect x="567.30" y="48.60" width="2.40" height="8.90" rx="0.6"/>
+        <rect x="567.30" y="86.50" width="2.40" height="8.90" rx="0.6"/>
+        <rect x="545.10" y="70.80" width="8.90" height="2.40" rx="0.6"/>
+        <rect x="583.00" y="70.80" width="8.90" height="2.40" rx="0.6"/>
+      </g>
+      <!-- 4 Protruding Cardinal Crosshair Bars -->
+      <g fill="#ef6714">
+        <rect x="565.90" y="11.50" width="5.20" height="37.70" rx="0.8"/>
+        <rect x="565.90" y="94.80" width="5.20" height="37.70" rx="0.8"/>
+        <rect x="508.00" y="69.40" width="37.70" height="5.20" rx="0.8"/>
+        <rect x="591.30" y="69.40" width="37.70" height="5.20" rx="0.8"/>
+      </g>
+      <!-- Center Target Lock Dot -->
+      <circle cx="568.50" cy="72.00" r="6.60" fill="#ef6714"/>
+    </g>
+
+  <!-- Signature Split Cyan/Orange Dot -->
+  <g clip-path="url(#dot-clip)">
+    <circle cx="634.5" cy="113.5" r="7.5" fill="#ef6714"/>
+    <circle cx="631.8" cy="113.5" r="7.2" fill="#1ac8ed"/>
+  </g>
+
+  <!-- .GG Extension (Baseline-Aligned) -->
+  <g fill="#ffffff">
+    <path transform="translate(648 61)" d="M 52.2 14.2 L 42.8 21.2 C 39.4 14.6 34.2 11.2 27.6 11.2 C 17.6 11.2 11.8 18.6 11.8 30.0 C 11.8 41.4 17.8 48.8 28.4 48.8 C 34.8 48.8 40.0 46.2 43.0 41.8 V 37.8 H 27.4 V 27.8 H 54.4 V 50.8 C 48.4 56.8 39.2 60.0 28.0 60.0 C 11.4 60.0 0.0 47.6 0.0 30.0 C 0.0 12.4 11.6 0.0 28.2 0.0 C 39.4 0.0 47.8 5.2 52.2 14.2 Z"/>
+    <path transform="translate(710 61)" d="M 52.2 14.2 L 42.8 21.2 C 39.4 14.6 34.2 11.2 27.6 11.2 C 17.6 11.2 11.8 18.6 11.8 30.0 C 11.8 41.4 17.8 48.8 28.4 48.8 C 34.8 48.8 40.0 46.2 43.0 41.8 V 37.8 H 27.4 V 27.8 H 54.4 V 50.8 C 48.4 56.8 39.2 60.0 28.0 60.0 C 11.4 60.0 0.0 47.6 0.0 30.0 C 0.0 12.4 11.6 0.0 28.2 0.0 C 39.4 0.0 47.8 5.2 52.2 14.2 Z"/>
+  </g>
+</svg>

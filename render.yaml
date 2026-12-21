@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: shotto-gg
+    runtime: node
+    plan: free
+    rootDir: poc
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"

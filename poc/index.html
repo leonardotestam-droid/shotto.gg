@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="it">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="SHOTTO.GG" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#0a0e17" />
+    <link rel="icon" type="image/svg+xml" href="/brand/shotto-favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/brand/favicon-32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/brand/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin="anonymous" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="anonymous" />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,700;0,800;0,900;1,800;1,900&family=Space+Grotesk:wght@500;600;700&display=swap"
+      crossorigin="anonymous"
+    />
+    <title>SHOTTO.GG</title>
+  </head>
+  <body>
+    <div id="app">
+      <!-- 100% Clean Rear Live Camera Feed (strict inline autoplay, zero native play overlay) -->
+      <video
+        id="camera-video"
+        playsinline
+        webkit-playsinline
+        muted
+        autoplay
+        disablepictureinpicture
+        disableremoteplayback
+      ></video>
+
+      <!-- Ultra-Lightweight 60 FPS Photorealistic Hands + 9mm Pistol Sequential Pose Rig -->
+      <div id="weapon-stage" class="weapon-stage" aria-hidden="true"></div>
+
+      <!-- Ultra-Lightweight GPU Perimeter Edge Glow (4 thin edge strips, < 2 MB VRAM on 3x Retina) -->
+      <div id="ambient-edge-glow" class="edge-glow-root glow--miss" aria-hidden="true">
+        <div class="edge-bar edge-bar--t"></div>
+        <div class="edge-bar edge-bar--r"></div>
+        <div class="edge-bar edge-bar--b"></div>
+        <div class="edge-bar edge-bar--l"></div>
+      </div>
+
+      <!-- Distinct Abyssal Noir Incoming Damage Vignette + Directional Threat Arc (GPU-only) -->
+      <div id="damage-vignette" class="damage-vignette" aria-hidden="true">
+        <div id="dmg-edge-top" class="dmg-edge dmg-edge--top"></div>
+        <div id="dmg-edge-right" class="dmg-edge dmg-edge--right"></div>
+        <div id="dmg-edge-bottom" class="dmg-edge dmg-edge--bottom"></div>
+        <div id="dmg-edge-left" class="dmg-edge dmg-edge--left"></div>
+        <div id="dmg-threat-arc" class="dmg-threat-arc"></div>
+        <div id="dmg-low-hp" class="dmg-low-hp"></div>
+      </div>
+
+      <!-- Pooled Zero-GC AAA Floating Damage Numbers Layer (White = Normal Hit, Flame Red = Headshot) -->
+      <div id="hit-feedback-layer" class="hit-feedback-layer" aria-hidden="true"></div>
+
+      <!-- Precision Optical Reticle (inspired by SHOTTO.GG 4-segment scope, ultra-minimal) -->
+      <div id="reticle" class="reticle reticle--neutral hidden" aria-hidden="true">
+        <div class="reticle-arm reticle-arm--t"></div>
+        <div class="reticle-arm reticle-arm--b"></div>
+        <div class="reticle-arm reticle-arm--l"></div>
+        <div class="reticle-arm reticle-arm--r"></div>
+        <div class="reticle-dot"></div>
+        <div id="hit-ring" class="hit-ring"></div>
+        <div id="hit-marker" class="hit-marker">
+          <span class="hm-outer hm-outer--tl"></span>
+          <span class="hm-outer hm-outer--tr"></span>
+          <span class="hm-outer hm-outer--bl"></span>
+          <span class="hm-outer hm-outer--br"></span>
+        </div>
+        <div id="hit-cover-badge" class="hit-cover-badge">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          </svg>
+        </div>
+        <div id="hit-elim-badge" class="hit-elim-badge"><span>KO</span></div>
+      </div>
+
+      <!-- Top Ultra-Minimal 1v1 Telemetry Strip (Electric Blue vs Flame Orange, safe-area aware) -->
+      <header id="hud-top" class="hud-top hidden" aria-label="Stato Duello 1v1">
+        <div class="hud-top-spacer" aria-hidden="true"></div>
+
+        <section id="pvp-hud-bar" class="duel-hud">
+          <!-- Left: Local Player HP (Electric Ocean Blue) -->
+          <div id="hud-me-side" class="duel-side duel-side--me">
+            <div class="duel-meta">
+              <span id="pvp-my-name" class="duel-name">ALPHA</span>
+              <span id="pvp-my-hp-text" class="duel-hp-num">100</span>
+            </div>
+            <div class="hp-track hp-track--me">
+              <div id="my-hp-trail" class="hp-trail hp-trail--me"></div>
+              <div id="my-hp-fill" class="hp-fill hp-fill--me hp--high"></div>
+            </div>
+          </div>
+
+          <!-- Center: Synchronized Score & P2P Micro-Link Line -->
+          <div class="duel-score-core">
+            <div class="duel-score-row">
+              <strong id="pvp-my-score" class="duel-score duel-score--me">0</strong>
+              <span class="duel-score-sep">:</span>
+              <strong id="pvp-opp-score" class="duel-score duel-score--opp">0</strong>
+            </div>
+            <span id="pvp-link-dot" class="duel-link-dot" title="Connessione P2P"></span>
+          </div>
+
+          <!-- Right: Opponent HP (Leonida Flame Orange) -->
+          <div id="hud-opp-side" class="duel-side duel-side--opp">
+            <div class="duel-meta duel-meta--opp">
+              <span id="pvp-opp-hp-text" class="duel-hp-num">100</span>
+              <span id="pvp-opp-name" class="duel-name">ATTESA</span>
+            </div>
+            <div class="hp-track hp-track--opp">
+              <div id="opp-hp-trail" class="hp-trail hp-trail--opp"></div>
+              <div id="opp-hp-fill" class="hp-fill hp-fill--opp hp--high"></div>
+            </div>
+          </div>
+        </section>
+
+        <button
+          id="btn-exit-lobby"
+          class="hud-micro-btn"
+          type="button"
+          title="Lobby 1v1"
+          aria-label="Lobby 1v1"
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+            <polyline points="16 17 21 12 16 7" />
+            <line x1="21" y1="12" x2="9" y2="12" />
+          </svg>
+        </button>
+      </header>
+
+      <!-- Bottom Ergonomic Thumb Controls (Ultra-Minimal Ammo Readout + Tactical Aperture Trigger) -->
+      <footer id="hud-bottom" class="hud-bottom hidden">
+        <div class="ammo-cluster">
+          <div id="ammo-box" class="ammo-pill">
+            <span id="ammo-count" class="ammo-current">12</span>
+            <span id="ammo-max" class="ammo-max">/12</span>
+          </div>
+          <button id="btn-reload" class="reload-btn" type="button" aria-label="Ricarica">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+              <path d="M3 3v5h5" />
+            </svg>
+            <span>RICARICA</span>
+          </button>
+        </div>
+
+        <button id="btn-fire" class="fire-btn" type="button" aria-label="Spara">
+          <span class="fire-btn-ring" aria-hidden="true">
+            <span class="fire-tick fire-tick--t"></span>
+            <span class="fire-tick fire-tick--r"></span>
+            <span class="fire-tick fire-tick--b"></span>
+            <span class="fire-tick fire-tick--l"></span>
+          </span>
+          <span class="fire-btn-label">SPARA</span>
+        </button>
+      </footer>
+
+      <!-- Cinematic Wasted / Mission Passed / Defeat Overlay (Leonida Tactical Noir) -->
+      <div id="pvp-state-overlay" class="pvp-state-overlay hidden">
+        <div class="pvp-cinematic-band">
+          <div id="pvp-state-kicker" class="pvp-state-kicker">SEI STATO COLPITO</div>
+          <h2 id="pvp-state-title" class="pvp-state-title">ELIMINATO</h2>
+          <div id="pvp-state-countdown" class="pvp-state-countdown">RESPAWN IN 4s</div>
+          <div id="pvp-respawn-bar-wrap" class="pvp-respawn-bar-wrap">
+            <div id="pvp-respawn-bar" class="pvp-respawn-bar"></div>
+          </div>
+          <p id="pvp-state-detail" class="pvp-state-detail"></p>
+          <div id="pvp-state-actions" class="pvp-state-actions hidden">
+            <button id="btn-pvp-rematch" class="shotto-btn shotto-btn--primary" type="button">RIVINCITA</button>
+            <button id="btn-pvp-exit" class="shotto-btn shotto-btn--glass" type="button">TORNA ALLA LOBBY</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Unified Non-Scrollable 1v1 PvP Entry & QR Staging Lobby (Leonida Tactical Noir) -->
+      <div id="lobby-overlay" class="lobby-overlay">
+        <div class="lobby-backdrop-glow" aria-hidden="true"></div>
+        <div class="lobby-card">
+          <div class="lobby-accent-strip" aria-hidden="true"></div>
+          <span class="chassis-corner chassis-corner--tl" aria-hidden="true"></span>
+          <span class="chassis-corner chassis-corner--tr" aria-hidden="true"></span>
+          <span class="chassis-corner chassis-corner--bl" aria-hidden="true"></span>
+          <span class="chassis-corner chassis-corner--br" aria-hidden="true"></span>
+
+          <div class="lobby-head">
+            <div class="lobby-brand">
+              <h1 class="brand-heading">
+                <img
+                  src="/brand/shotto-logo-horizontal.svg"
+                  alt="SHOTTO.GG"
+                  class="brand-logo"
+                  width="244"
+                  height="45"
+                  decoding="sync"
+                  fetchpriority="high"
+                  draggable="false"
+                />
+              </h1>
+              <span class="lobby-tagline">REAL-WORLD 1v1 AR DUEL</span>
+            </div>
+            <button
+              id="btn-lobby-close"
+              class="hud-micro-btn hidden"
+              type="button"
+              title="Torna in arena"
+              aria-label="Torna in arena"
+            >
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+
+          <div id="ios-wkwebview-warn" class="warn-box hidden">
+            <svg class="warn-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+              <line x1="12" y1="9" x2="12" y2="13" />
+              <line x1="12" y1="17" x2="12.01" y2="17" />
+            </svg>
+            <span>Su iOS apri questo link direttamente in <strong>Safari</strong> per prestazioni WebGPU e sensori a 60 Hz.</span>
+          </div>
+
+          <!-- Pre-Room 1v1 Create / Join Panel -->
+          <div id="lobby-entry-panel" class="lobby-panel">
+            <div id="lobby-invite-banner" class="invite-banner hidden">
+              <span class="invite-dot"></span>
+              <span id="lobby-invite-text">INVITO STANZA RILEVATO</span>
+            </div>
+
+            <label class="lobby-field">
+              <span class="lobby-field-label">
+                <span class="field-dot" aria-hidden="true"></span>
+                CALLSIGN GIOCATORE
+              </span>
+              <input
+                id="lobby-callsign"
+                type="text"
+                maxlength="12"
+                value="ALPHA"
+                placeholder="ES. JASON"
+                autocomplete="nickname"
+                autocapitalize="characters"
+              />
+            </label>
+
+            <div class="lobby-join-block">
+              <div class="lobby-action-box">
+                <button id="btn-lobby-create" class="shotto-btn shotto-btn--primary" type="button">
+                  CREA STANZA 1v1
+                </button>
+                <span class="lobby-action-sub">Genera codice a 4 caratteri e QR Code istantaneo</span>
+              </div>
+
+              <div class="lobby-divider"><span id="lobby-divider-text">OPPURE UNISCITI CON CODICE</span></div>
+
+              <div class="lobby-join-row">
+                <input
+                  id="lobby-room-input"
+                  class="room-code-input"
+                  type="text"
+                  maxlength="4"
+                  placeholder="ABCD"
+                  autocomplete="off"
+                  autocapitalize="characters"
+                  spellcheck="false"
+                />
+                <button id="btn-lobby-join" class="shotto-btn shotto-btn--cyan lobby-join-btn" type="button">
+                  UNISCITI
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active Room Waiting / QR Code Staging Panel (Non-Scrollable, Compact Fit) -->
+          <div id="lobby-room-panel" class="lobby-panel hidden">
+            <div class="lobby-roster">
+              <div class="roster-slot roster-slot--host roster-slot--ready">
+                <span class="roster-dot"></span>
+                <div class="roster-info">
+                  <span class="roster-role">HOST</span>
+                  <strong id="lobby-roster-host">ALPHA</strong>
+                </div>
+              </div>
+              <span class="roster-vs">VS</span>
+              <div id="lobby-roster-guest-slot" class="roster-slot roster-slot--guest roster-slot--waiting">
+                <span class="roster-dot"></span>
+                <div class="roster-info">
+                  <span class="roster-role">AVVERSARIO</span>
+                  <strong id="lobby-roster-guest">In attesa...</strong>
+                </div>
+              </div>
+            </div>
+
+            <div class="qr-stage">
+              <div class="qr-reticle-wrap">
+                <span class="qr-bracket qr-bracket--tl" aria-hidden="true"></span>
+                <span class="qr-bracket qr-bracket--tr" aria-hidden="true"></span>
+                <span class="qr-bracket qr-bracket--bl" aria-hidden="true"></span>
+                <span class="qr-bracket qr-bracket--br" aria-hidden="true"></span>
+                <div class="qr-frame">
+                  <canvas id="lobby-qr-canvas" width="168" height="168"></canvas>
+                </div>
+              </div>
+              <div class="qr-code-bar">
+                <div class="qr-code-group">
+                  <span class="qr-label">CODICE STANZA</span>
+                  <div id="lobby-code-display" class="room-code-big">----</div>
+                </div>
+                <button id="btn-lobby-copy" class="copy-link-btn" type="button">
+                  COPIA LINK
+                </button>
+              </div>
+            </div>
+
+            <div class="lobby-room-actions">
+              <button id="btn-lobby-enter" class="shotto-btn shotto-btn--primary" type="button">
+                ENTRA IN ARENA
+              </button>
+              <button id="btn-lobby-cancel" class="shotto-btn shotto-btn--ghost" type="button">
+                ESCI DALLA STANZA
+              </button>
+            </div>
+          </div>
+
+          <div id="lobby-status" class="lobby-status"></div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

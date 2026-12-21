@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="SHOTTO.GG App Icon">
+  <defs>
+    <radialGradient id="bg-void" cx="50%" cy="46%" r="68%">
+      <stop offset="0%" stop-color="#121a2b"/>
+      <stop offset="62%" stop-color="#0c111d"/>
+      <stop offset="100%" stop-color="#0a0e17"/>
+    </radialGradient>
+    <radialGradient id="aura-cyan" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#1ac8ed" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#1ac8ed" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#1ac8ed" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="aura-orange" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ef6714" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#ef6714" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#ef6714" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="icon-clip">
+      <rect width="512" height="512" rx="112"/>
+    </clipPath>
+    <clipPath id="icon-dot-clip">
+      <circle cx="256.0" cy="256.0" r="22.0"/>
+    </clipPath>
+  </defs>
+
+  <!-- Rounded Obsidian Midnight App Icon Container -->
+  <rect width="512" height="512" rx="112" fill="url(#bg-void)"/>
+  <g clip-path="url(#icon-clip)">
+    <circle cx="164" cy="256" r="210" fill="url(#aura-cyan)"/>
+    <circle cx="348" cy="256" r="210" fill="url(#aura-orange)"/>
+  </g>
+  <rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="rgba(255,255,255,0.09)" stroke-width="2"/>
+
+  <g transform="translate(256.0 256.0) scale(0.980) translate(-256.0 -256.0)">
+    <!-- Left Half Outer Scope Ring (Electric Cyan) -->
+    <path d="M 228.30 405.45 A 152.00 152.00 0 0 1 106.55 283.70 M 106.55 228.30 A 152.00 152.00 0 0 1 228.30 106.55" fill="none" stroke="#1ac8ed" stroke-width="28.0" stroke-linecap="butt"/>
+    <!-- Right Half Outer Scope Ring (Flame Orange) -->
+    <path d="M 283.70 106.55 A 152.00 152.00 0 0 1 405.45 228.30 M 405.45 283.70 A 152.00 152.00 0 0 1 283.70 405.45" fill="none" stroke="#ef6714" stroke-width="28.0" stroke-linecap="butt"/>
+    <!-- Inner Precision Segmented Scope Ring (Pure White) -->
+    <path d="M 365.75 278.33 A 112.00 112.00 0 0 1 278.33 365.75 M 233.67 365.75 A 112.00 112.00 0 0 1 146.25 278.33 M 146.25 233.67 A 112.00 112.00 0 0 1 233.67 146.25 M 278.33 146.25 A 112.00 112.00 0 0 1 365.75 233.67" fill="none" stroke="#ffffff" stroke-width="12.5" stroke-linecap="butt"/>
+
+    <!-- Inner Precision White Hairline Needles -->
+    <g fill="#ffffff">
+      <rect x="252.00" y="186.00" width="8.00" height="28.00" rx="2"/>
+      <rect x="252.00" y="298.00" width="8.00" height="28.00" rx="2"/>
+      <rect x="186.00" y="252.00" width="28.00" height="8.00" rx="2"/>
+      <rect x="298.00" y="252.00" width="28.00" height="8.00" rx="2"/>
+    </g>
+
+    <!-- Cardinal Crosshair Bars: Top & Left Cyan, Bottom & Right Orange -->
+    <g fill="#1ac8ed">
+      <rect x="247.00" y="68.00" width="18.00" height="120.00" rx="2.5"/>
+      <rect x="68.00" y="247.00" width="120.00" height="18.00" rx="2.5"/>
+    </g>
+    <g fill="#ef6714">
+      <rect x="247.00" y="324.00" width="18.00" height="120.00" rx="2.5"/>
+      <rect x="324.00" y="247.00" width="120.00" height="18.00" rx="2.5"/>
+    </g>
+
+    <!-- Signature Split Cyan/Orange Target Core Dot -->
+    <g clip-path="url(#icon-dot-clip)">
+      <circle cx="256.0" cy="256.0" r="23.0" fill="#ef6714"/>
+      <circle cx="248.08" cy="256.0" r="22.0" fill="#1ac8ed"/>
+    </g>
+  </g>
+</svg>

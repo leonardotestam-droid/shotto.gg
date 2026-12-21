@@ -1,0 +1,2384 @@
+:root {
+  /* ==========================================================================
+   * SHOTTO.GG — "LEONIDA TACTICAL NOIR" DESIGN SYSTEM
+   * Obsidian Void × Electric Ocean Blue (#1ac8ed) × Leonida Flame Orange (#ef6714)
+   * ========================================================================== */
+
+  /* Surfaces & Nocturnal Glass */
+  --bg-obsidian: #0a0e17;
+  --bg-surface: #0f1624;
+  --bg-elevated: #151f33;
+  --bg-input: #070b13;
+  --glass-hud: rgba(10, 14, 23, 0.56);
+  --glass-panel: rgba(12, 18, 30, 0.86);
+  --glass-heavy: rgba(10, 14, 23, 0.94);
+  --border-subtle: rgba(210, 232, 255, 0.12);
+  --border-strong: rgba(210, 232, 255, 0.22);
+
+  /* Electric Ocean Blue / Cyan (Local Player / System / Precision / Body Lock) */
+  --shotto-blue: #1ac8ed;
+  --shotto-blue-deep: #0c7cd5;
+  --shotto-blue-cobalt: #1056a8;
+  --shotto-ice: #d6f6ff;
+
+  /* Leonida Flame Orange (High-Energy Action / Opponent / Headshot / Critical) */
+  --shotto-orange: #ef6714;
+  --shotto-sunset: #ff8c2b;
+  --shotto-amber: #ffb156;
+  --shotto-ember: #b83c07;
+  --shotto-crit: #ff3b1f;
+  --shotto-cover: #d49b4b;
+
+  /* Optical Neutrals & Typography */
+  --text-white: #ffffff;
+  --text-primary: #f1f6fc;
+  --text-secondary: #8fa3bf;
+  --text-muted: #596c87;
+  --font-display: 'Barlow Condensed', 'DIN Condensed', 'Avenir Next Condensed', 'Roboto Condensed', 'Arial Narrow', Impact, sans-serif;
+  --font-sans: 'Space Grotesk', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+
+  /* Signature Gradients & Motion Curves */
+  --grad-flame: linear-gradient(135deg, #ef6714 0%, #ff7e29 52%, #ff9a3c 100%);
+  --grad-ocean: linear-gradient(135deg, #1ac8ed 0%, #0ea5e9 100%);
+  --grad-duel-hairline: linear-gradient(90deg, #1ac8ed 0%, #ffffff 50%, #ef6714 100%);
+  --grad-victory-title: linear-gradient(180deg, #fff5db 0%, #ffb156 48%, #ef6714 100%);
+  --ease-tactical: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100dvh;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--bg-obsidian);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+.reload-btn,
+.hud-micro-btn,
+.shotto-btn,
+.copy-link-btn {
+  font-family: inherit;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.fire-btn {
+  font-family: inherit;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+input,
+textarea {
+  font-family: inherit;
+  -webkit-user-select: text;
+  user-select: text;
+  touch-action: manipulation;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* ============================================================================
+ * BASE VIEWPORT LAYERS (CLEAN CAMERA + ZERO-LAG 60 FPS PISTOL POSE RIG)
+ * ============================================================================ */
+
+#camera-video,
+.weapon-stage,
+.hit-feedback-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+#camera-video {
+  object-fit: cover;
+  background: radial-gradient(circle at 50% 24%, #121c30 0%, #0a0e17 76%);
+  z-index: 1;
+  pointer-events: none;
+}
+
+#camera-video::-webkit-media-controls,
+#camera-video::-webkit-media-controls-enclosure,
+#camera-video::-webkit-media-controls-panel,
+#camera-video::-webkit-media-controls-start-playback-button,
+#camera-video::-webkit-media-controls-play-button,
+#camera-video::-webkit-media-controls-overlay-play-button {
+  display: none !important;
+  -webkit-appearance: none !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* Pure 2D GPU-Composited Photorealistic Pistol & Hands Stage (zero perspective/filter overhead) */
+.weapon-stage {
+  pointer-events: none;
+  z-index: 3;
+  overflow: hidden;
+  contain: layout style size;
+}
+
+.weapon-rig-frame {
+  position: absolute;
+  transform-origin: 50% 94%;
+  will-change: transform;
+  pointer-events: none;
+  contain: layout style;
+}
+
+.weapon-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* ============================================================================
+ * 4E. POOLED ZERO-GC FLOATING DAMAGE NUMBERS LAYER
+ * Pure GPU transform + opacity (zero layout reflow, zero filter repaints)
+ * ============================================================================ */
+
+.hit-feedback-layer {
+  pointer-events: none;
+  z-index: 8;
+  overflow: hidden;
+  contain: layout style size;
+}
+
+.dmg-pop {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+  font-family: var(--font-display);
+  font-style: italic;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  line-height: 0.9;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.dmg-pop-badge {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+/* Normal Body Hit (TORSO): Pure Optical White with sharp obsidian outline */
+.dmg-pop--torso {
+  font-size: 28px;
+  color: var(--text-white);
+  text-shadow:
+    0 2px 0 rgba(6, 10, 18, 0.96),
+    0 0 6px rgba(6, 10, 18, 0.8);
+}
+
+/* Normal Limb Hit (LIMB): Crisp Cool-White, compact */
+.dmg-pop--limb {
+  font-size: 22px;
+  color: #d8ecff;
+  text-shadow:
+    0 2px 0 rgba(6, 10, 18, 0.94),
+    0 0 5px rgba(6, 10, 18, 0.72);
+}
+
+/* Headshot (HEAD): Incandescent Critical Flame Red-Orange with sharp edge & orange heat glow */
+.dmg-pop--head {
+  font-size: 38px;
+  color: #ff4d1a;
+  text-shadow:
+    0 2px 0 rgba(6, 10, 18, 0.98),
+    0 0 12px rgba(239, 103, 20, 0.88);
+}
+
+.dmg-pop--head .dmg-pop-badge {
+  color: #ff7833;
+}
+
+/* Elimination (KO) Finisher Surge */
+.dmg-pop--elim {
+  text-shadow:
+    0 2px 0 rgba(6, 10, 18, 0.98),
+    0 0 14px rgba(255, 59, 31, 0.94);
+}
+
+/* ============================================================================
+ * 4C. ULTRA-LIGHTWEIGHT GPU PERIMETER EDGE GLOW (< 2 MB VRAM ON 3x RETINA)
+ * 4 thin edge bars only -> zero iOS JetSam OOM, pure GPU opacity + transform.
+ * ============================================================================ */
+
+.edge-glow-root {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 4;
+  opacity: 0;
+  transition: opacity 0.14s ease-out;
+  --edge-c1: rgba(36, 84, 156, 0.22);
+  --edge-c2: rgba(16, 46, 98, 0);
+}
+
+.edge-glow-root.is-active {
+  opacity: 1;
+}
+
+/* HEADSHOT (HEAD): Incandescent Flame Orange perimeter */
+.edge-glow-root.glow--head {
+  --edge-c1: rgba(255, 84, 24, 0.86);
+  --edge-c2: rgba(239, 103, 20, 0.3);
+}
+
+/* TORSO / LIMB: Electric Ocean Cyan perimeter */
+.edge-glow-root.glow--body {
+  --edge-c1: rgba(26, 200, 237, 0.78);
+  --edge-c2: rgba(12, 124, 213, 0.24);
+}
+
+/* COVER_BLOCKED: Warm Muted Amber perimeter */
+.edge-glow-root.glow--cover {
+  --edge-c1: rgba(218, 152, 62, 0.48);
+  --edge-c2: rgba(140, 88, 30, 0.14);
+}
+
+/* MISS / NEUTRAL / BYSTANDER: Ultra-subtle Midnight Blue rim (nearly invisible) */
+.edge-glow-root.glow--miss {
+  --edge-c1: rgba(36, 84, 156, 0.22);
+  --edge-c2: rgba(16, 46, 98, 0);
+}
+
+.edge-bar {
+  position: absolute;
+  pointer-events: none;
+  opacity: 0.2;
+  transition: opacity 0.14s ease-out, transform 0.16s var(--ease-tactical);
+}
+
+.edge-bar--t {
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 28px;
+  transform-origin: top center;
+  background: linear-gradient(to bottom, var(--edge-c1) 0%, var(--edge-c2) 48%, transparent 100%);
+}
+
+.edge-bar--b {
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 28px;
+  transform-origin: bottom center;
+  background: linear-gradient(to top, var(--edge-c1) 0%, var(--edge-c2) 48%, transparent 100%);
+}
+
+.edge-bar--l {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 22px;
+  transform-origin: left center;
+  background: linear-gradient(to right, var(--edge-c1) 0%, var(--edge-c2) 50%, transparent 100%);
+}
+
+.edge-bar--r {
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 22px;
+  transform-origin: right center;
+  background: linear-gradient(to left, var(--edge-c1) 0%, var(--edge-c2) 50%, transparent 100%);
+}
+
+/* Real-time aiming intensity by zone */
+.edge-glow-root.glow--head .edge-bar {
+  opacity: 0.78;
+}
+
+.edge-glow-root.glow--body .edge-bar {
+  opacity: 0.68;
+}
+
+.edge-glow-root.glow--cover .edge-bar {
+  opacity: 0.48;
+}
+
+.edge-glow-root.glow--miss .edge-bar {
+  opacity: 0.16;
+}
+
+/* Shot / Host Hit Confirmation Surge (pure GPU opacity + scaleX/scaleY inward wave) */
+.edge-glow-root.is-pulse .edge-bar {
+  opacity: 1;
+  transition: opacity 0.04s ease-out, transform 0.05s ease-out;
+}
+
+.edge-glow-root.is-pulse .edge-bar--t,
+.edge-glow-root.is-pulse .edge-bar--b {
+  transform: scaleY(1.65);
+}
+
+.edge-glow-root.is-pulse .edge-bar--l,
+.edge-glow-root.is-pulse .edge-bar--r {
+  transform: scaleX(1.65);
+}
+
+.edge-glow-root.glow--miss.is-pulse .edge-bar {
+  opacity: 0.54;
+}
+
+/* ============================================================================
+ * 4D. INCOMING DAMAGE VIGNETTE & DIRECTIONAL THREAT ARC (ABYSSAL NOIR)
+ * Zero persistent fullscreen will-change layers -> prevents mobile GPU OOM.
+ * ============================================================================ */
+
+.damage-vignette {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+  overflow: hidden;
+}
+
+.dmg-edge {
+  position: absolute;
+  opacity: 0;
+  transition: opacity 0.3s ease-out;
+}
+
+.dmg-edge.active {
+  opacity: 1;
+  transition: opacity 0.035s ease-in;
+}
+
+.dmg-edge--top {
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 24%;
+  background: linear-gradient(to bottom, rgba(6, 10, 18, 0.9) 0%, rgba(214, 34, 24, 0.58) 36%, transparent 100%);
+}
+
+.dmg-edge--bottom {
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 24%;
+  background: linear-gradient(to top, rgba(6, 10, 18, 0.9) 0%, rgba(214, 34, 24, 0.58) 36%, transparent 100%);
+}
+
+.dmg-edge--left {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 22%;
+  background: linear-gradient(to right, rgba(6, 10, 18, 0.9) 0%, rgba(214, 34, 24, 0.58) 36%, transparent 100%);
+}
+
+.dmg-edge--right {
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 22%;
+  background: linear-gradient(to left, rgba(6, 10, 18, 0.9) 0%, rgba(214, 34, 24, 0.58) 36%, transparent 100%);
+}
+
+/* Inner Directional Threat Arc around reticle pointing toward attacker */
+.dmg-threat-arc {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 132px;
+  height: 132px;
+  border-radius: 999px;
+  border: 3.5px solid transparent;
+  border-top-color: var(--shotto-crit);
+  opacity: 0;
+  transform: translate(-50%, -50%) rotate(0deg) scale(1.06);
+  transition: opacity 0.34s ease-out;
+}
+
+.dmg-threat-arc.active {
+  opacity: 0.96;
+  transition: opacity 0.03s ease-in;
+}
+
+/* Low-HP Peripheral Tunnel (center stays 100% open & bright) */
+.dmg-low-hp {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  background: radial-gradient(
+    ellipse at center,
+    transparent 56%,
+    rgba(6, 10, 18, 0.64) 84%,
+    rgba(184, 34, 20, 0.72) 100%
+  );
+  transition: opacity 0.28s ease;
+}
+
+.dmg-low-hp.active {
+  opacity: 1;
+  animation: lowHpBreathe 1.45s ease-in-out infinite;
+}
+
+@keyframes lowHpBreathe {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 0.9;
+  }
+}
+
+/* ============================================================================
+ * 4B. PRECISION OPTICAL RETICLE (4-SEGMENT SCOPE, ULTRA-MINIMAL)
+ * ============================================================================ */
+
+.reticle {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 32px;
+  height: 32px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 6;
+  will-change: transform;
+  --ret-color: rgba(255, 255, 255, 0.92);
+  --ret-glow: rgba(6, 10, 18, 0.45);
+}
+
+.reticle--lock {
+  --ret-color: var(--shotto-blue);
+  --ret-glow: rgba(26, 200, 237, 0.62);
+}
+
+.reticle--head {
+  --ret-color: #ff5a14;
+  --ret-glow: rgba(239, 103, 20, 0.78);
+}
+
+.reticle--cover {
+  --ret-color: var(--shotto-cover);
+  --ret-glow: rgba(212, 155, 75, 0.42);
+}
+
+.reticle-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+  background: var(--ret-color);
+  box-shadow:
+    0 0 0 1px rgba(6, 10, 18, 0.88),
+    0 0 6px var(--ret-glow);
+}
+
+.reticle-arm {
+  position: absolute;
+  background: var(--ret-color);
+  border-radius: 0.75px;
+  box-shadow:
+    0 0 0 1px rgba(6, 10, 18, 0.82),
+    0 0 6px var(--ret-glow);
+  will-change: transform;
+  transition: transform 0.08s var(--ease-tactical);
+}
+
+.reticle-arm--t {
+  width: 1.5px;
+  height: 7.5px;
+  left: 50%;
+  top: 0;
+  transform: translate(-50%, 0);
+}
+
+.reticle-arm--b {
+  width: 1.5px;
+  height: 7.5px;
+  left: 50%;
+  bottom: 0;
+  transform: translate(-50%, 0);
+}
+
+.reticle-arm--l {
+  height: 1.5px;
+  width: 7.5px;
+  top: 50%;
+  left: 0;
+  transform: translate(0, -50%);
+}
+
+.reticle-arm--r {
+  height: 1.5px;
+  width: 7.5px;
+  top: 50%;
+  right: 0;
+  transform: translate(0, -50%);
+}
+
+/* Subtle inward optical lock tightening on target */
+.reticle--lock .reticle-arm--t,
+.reticle--head .reticle-arm--t {
+  transform: translate(-50%, 2.5px);
+}
+.reticle--lock .reticle-arm--b,
+.reticle--head .reticle-arm--b {
+  transform: translate(-50%, -2.5px);
+}
+.reticle--lock .reticle-arm--l,
+.reticle--head .reticle-arm--l {
+  transform: translate(2.5px, -50%);
+}
+.reticle--lock .reticle-arm--r,
+.reticle--head .reticle-arm--r {
+  transform: translate(-2.5px, -50%);
+}
+
+/* Discreet GPU-only pulse while YOLO26n warms up */
+.reticle--warming {
+  animation: reticleWarm 1.15s ease-in-out infinite;
+}
+
+@keyframes reticleWarm {
+  0%,
+  100% {
+    opacity: 0.42;
+  }
+  50% {
+    opacity: 0.92;
+  }
+}
+
+/* Crisp ballistic recoil bloom (85ms) */
+.reticle--recoil .reticle-arm--t {
+  transform: translate(-50%, -5.5px);
+}
+.reticle--recoil .reticle-arm--b {
+  transform: translate(-50%, 5.5px);
+}
+.reticle--recoil .reticle-arm--l {
+  transform: translate(-5.5px, -50%);
+}
+.reticle--recoil .reticle-arm--r {
+  transform: translate(5.5px, -50%);
+}
+
+/* Dual-Layer Hit-Marker & Shockwave Ring (White = Normal, Flame Red-Orange = Headshot/KO) */
+.hit-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  border: 1.75px solid rgba(255, 255, 255, 0.94);
+  box-shadow:
+    0 0 0 1px rgba(6, 10, 18, 0.55),
+    0 0 10px rgba(255, 255, 255, 0.55);
+  opacity: 0;
+  transform: translate(-50%, -50%) scale(0.35);
+  will-change: transform, opacity;
+  pointer-events: none;
+}
+
+.hit-ring.hit-ring--head {
+  border-width: 2.25px;
+  border-color: #ff4d1a;
+  box-shadow:
+    0 0 0 1px rgba(6, 10, 18, 0.72),
+    0 0 16px rgba(239, 103, 20, 0.88);
+}
+
+.hit-marker {
+  position: absolute;
+  inset: 2px;
+  opacity: 0;
+  transform: scale(0.65) rotate(45deg);
+  will-change: opacity, transform;
+  --hm-color: #ffffff;
+  --hm-glow: rgba(255, 255, 255, 0.65);
+}
+
+.hit-marker::before,
+.hit-marker::after {
+  content: '';
+  position: absolute;
+  background: linear-gradient(
+    to bottom,
+    var(--hm-color) 0%,
+    var(--hm-color) 30%,
+    transparent 30%,
+    transparent 70%,
+    var(--hm-color) 70%,
+    var(--hm-color) 100%
+  );
+  border-radius: 1px;
+  box-shadow: 0 0 0 0.75px rgba(6, 10, 18, 0.78);
+}
+
+.hit-marker::before {
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  transform: translateX(-50%);
+}
+
+.hit-marker::after {
+  top: 50%;
+  left: 0;
+  right: 0;
+  height: 2px;
+  transform: translateY(-50%);
+  background: linear-gradient(
+    to right,
+    var(--hm-color) 0%,
+    var(--hm-color) 30%,
+    transparent 30%,
+    transparent 70%,
+    var(--hm-color) 70%,
+    var(--hm-color) 100%
+  );
+}
+
+/* Outer Double-Chevron Ticks (Headshot & Elimination confirmation) */
+.hm-outer {
+  position: absolute;
+  width: 6.5px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--hm-color);
+  opacity: 0;
+  box-shadow:
+    0 0 0 0.7px rgba(6, 10, 18, 0.72),
+    0 0 8px var(--hm-glow);
+}
+
+.hm-outer--tl {
+  top: -5px;
+  left: 50%;
+  width: 2px;
+  height: 6.5px;
+  transform: translateX(-50%);
+}
+
+.hm-outer--br {
+  bottom: -5px;
+  left: 50%;
+  width: 2px;
+  height: 6.5px;
+  transform: translateX(-50%);
+}
+
+.hm-outer--bl {
+  left: -5px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.hm-outer--tr {
+  right: -5px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.hit-marker.active--head {
+  --hm-color: #ff451a;
+  --hm-glow: rgba(255, 90, 20, 0.92);
+}
+
+.hit-marker.active--head .hm-outer,
+.hit-marker.active--elim .hm-outer {
+  opacity: 1;
+}
+
+.hit-marker.active--elim:not(.active--head) {
+  --hm-color: #ff6b1a;
+  --hm-glow: rgba(239, 103, 20, 0.85);
+}
+
+.hit-cover-badge {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 13px);
+  display: grid;
+  place-items: center;
+  color: var(--shotto-cover);
+  opacity: 0;
+  transform: translate(-50%, -50%);
+  will-change: transform, opacity;
+}
+
+/* Sharp GTA-style angled KO micro-pill */
+.hit-elim-badge {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 14px);
+  padding: 2px 9px;
+  border-radius: 3px;
+  background: linear-gradient(135deg, #ff5a14 0%, #d92614 100%);
+  border: 1px solid rgba(255, 224, 196, 0.7);
+  color: var(--text-white);
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 900;
+  font-style: italic;
+  letter-spacing: 0.14em;
+  line-height: 1.1;
+  opacity: 0;
+  transform: translate(-50%, 0);
+  will-change: transform, opacity;
+  clip-path: polygon(8% 0, 100% 0, 92% 100%, 0 100%);
+  box-shadow: 0 3px 12px rgba(239, 103, 20, 0.65);
+}
+
+.hit-elim-badge span {
+  display: inline-block;
+}
+
+/* ============================================================================
+ * 4A. TOP ULTRA-MINIMAL 1v1 TELEMETRY STRIP (NO BULKY BOX, ZERO BACKDROP-BLUR)
+ * Layout: [Spacer] — [TU (BLUE) | 0 : 0 | AVVERSARIO (ORANGE)] — [Lobby Micro]
+ * ============================================================================ */
+
+.hud-top {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top));
+  left: max(10px, env(safe-area-inset-left));
+  right: max(10px, env(safe-area-inset-right));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.hud-top > * {
+  pointer-events: auto;
+}
+
+.hud-top-spacer {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.hud-micro-btn {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  background: rgba(10, 14, 23, 0.54);
+  border: 1px solid rgba(210, 232, 255, 0.14);
+  color: var(--text-primary);
+  opacity: 0.72;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: transform 0.09s var(--ease-tactical), opacity 0.14s ease, border-color 0.14s ease;
+}
+
+.hud-micro-btn:active {
+  opacity: 1;
+  transform: scale(0.91);
+  border-color: rgba(26, 200, 237, 0.65);
+}
+
+/* Floating slim optical scrim strip — maximum camera visibility */
+.duel-hud {
+  position: relative;
+  flex: 1;
+  max-width: 452px;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 11px 6px;
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(10, 14, 23, 0.62) 0%, rgba(10, 14, 23, 0.42) 100%);
+  border: 1px solid rgba(210, 232, 255, 0.1);
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* Razor-thin 1px Blue -> Transparent -> Orange top optical hairline */
+.duel-hud::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 4%;
+  right: 4%;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(26, 200, 237, 0.85) 26%,
+    rgba(255, 255, 255, 0.22) 50%,
+    rgba(239, 103, 20, 0.85) 74%,
+    transparent 100%
+  );
+}
+
+.duel-side {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  transition: opacity 0.2s ease;
+}
+
+.duel-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 5px;
+  line-height: 1;
+}
+
+.duel-name {
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-shadow: 0 1px 2px rgba(6, 10, 18, 0.92);
+}
+
+.duel-side--me .duel-name {
+  color: var(--shotto-ice);
+}
+
+.duel-side--opp .duel-name {
+  color: #ffd9bf;
+  text-align: right;
+}
+
+.duel-hp-num {
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+  flex-shrink: 0;
+  text-shadow: 0 1px 2px rgba(6, 10, 18, 0.94);
+}
+
+/* Razor-Slim Geometric Dual HP Bars (4.5px height, GPU-Only scaleX) */
+.hp-track {
+  position: relative;
+  width: 100%;
+  height: 4.5px;
+  border-radius: 2px;
+  background: rgba(6, 10, 18, 0.72);
+  overflow: hidden;
+}
+
+.hp-trail,
+.hp-fill {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 2px;
+  transform: scaleX(1);
+  will-change: transform;
+}
+
+.hp-track--me .hp-trail,
+.hp-track--me .hp-fill {
+  transform-origin: left center;
+}
+
+.hp-track--opp .hp-trail,
+.hp-track--opp .hp-fill {
+  transform-origin: right center;
+}
+
+/* Smooth trailing damage ghost (GPU transform only) */
+.hp-trail--me {
+  background: rgba(214, 246, 255, 0.88);
+  transition: transform 0.54s var(--ease-tactical) 0.12s;
+}
+
+.hp-trail--opp {
+  background: rgba(255, 224, 198, 0.88);
+  transition: transform 0.54s var(--ease-tactical) 0.12s;
+}
+
+.hp-trail.no-delay {
+  transition: transform 0.14s ease-out 0s;
+}
+
+.hp-fill {
+  transition: transform 0.1s ease-out;
+}
+
+/* Local Player HP: Electric Ocean Blue -> Amber Sunset -> Critical Ember */
+.hp-fill--me.hp--high {
+  background: linear-gradient(90deg, #0ea5e9 0%, #1ac8ed 100%);
+}
+
+.hp-fill--me.hp--mid {
+  background: linear-gradient(90deg, #ef6714 0%, #ffa940 100%);
+}
+
+.hp-fill--me.hp--low {
+  background: linear-gradient(90deg, #d9261c 0%, #ff4726 100%);
+}
+
+/* Opponent HP: Leonida Flame Orange -> Deep Amber -> Critical Crimson-Orange */
+.hp-fill--opp.hp--high {
+  background: linear-gradient(270deg, #ef6714 0%, #ff8c2b 100%);
+}
+
+.hp-fill--opp.hp--mid {
+  background: linear-gradient(270deg, #d95314 0%, #f59e0b 100%);
+}
+
+.hp-fill--opp.hp--low {
+  background: linear-gradient(270deg, #b91c1c 0%, #ff3b1f 100%);
+}
+
+/* Eliminated / Respawning Side State */
+.duel-side--ko {
+  opacity: 0.54;
+}
+
+.duel-side--ko .duel-hp-num {
+  color: #ff5a1f;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  animation: koBlink 0.9s ease-in-out infinite;
+}
+
+@keyframes koBlink {
+  0%,
+  100% {
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* Center Score Core (Blue : Orange + Micro P2P Line) */
+.duel-score-core {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0 3px;
+}
+
+.duel-score-row {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-family: var(--font-display);
+  font-variant-numeric: tabular-nums;
+  line-height: 0.92;
+}
+
+.duel-score {
+  font-size: 21px;
+  font-weight: 900;
+  text-shadow: 0 1px 4px rgba(6, 10, 18, 0.94);
+}
+
+.duel-score--me {
+  color: var(--shotto-blue);
+}
+
+.duel-score--opp {
+  color: var(--shotto-orange);
+}
+
+.duel-score-sep {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  opacity: 0.65;
+}
+
+.duel-link-dot {
+  width: 12px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--shotto-amber);
+  opacity: 0.72;
+  transition: background-color 0.25s ease, opacity 0.25s ease;
+}
+
+.duel-link-dot.is-live {
+  background: var(--shotto-blue);
+  opacity: 1;
+}
+
+.duel-link-dot.is-offline {
+  background: var(--shotto-crit);
+  opacity: 0.9;
+}
+
+/* ============================================================================
+ * 4F. BOTTOM ERGONOMIC THUMB CONTROLS (ULTRA-MINIMAL, SAFE-AREA AWARE)
+ * ============================================================================ */
+
+.hud-bottom {
+  position: absolute;
+  bottom: max(20px, env(safe-area-inset-bottom));
+  left: max(14px, env(safe-area-inset-left));
+  right: max(18px, env(safe-area-inset-right));
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 10px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+.hud-bottom > * {
+  pointer-events: auto;
+}
+
+.ammo-cluster {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Slim optical readout with 2.5px cyan left accent (snaps orange on low ammo) */
+.ammo-pill {
+  position: relative;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0 11px 0 12px;
+  border-radius: 9px;
+  background: var(--glass-hud);
+  border: 1px solid rgba(210, 232, 255, 0.13);
+  border-left: 2.5px solid var(--shotto-blue);
+  font-variant-numeric: tabular-nums;
+  transition: border-color 0.16s ease;
+}
+
+.ammo-pill.is-low {
+  border-color: rgba(239, 103, 20, 0.45);
+  border-left-color: var(--shotto-orange);
+}
+
+.ammo-pill.is-low .ammo-current {
+  color: var(--shotto-sunset);
+}
+
+.ammo-current {
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 900;
+  line-height: 0.92;
+  color: var(--text-white);
+  text-shadow: 0 1px 3px rgba(6, 10, 18, 0.92);
+}
+
+.ammo-max {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  align-self: center;
+  margin-top: 5px;
+}
+
+.reload-btn {
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 11px;
+  border-radius: 9px;
+  background: var(--glass-hud);
+  border: 1px solid rgba(210, 232, 255, 0.13);
+  color: var(--text-primary);
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  cursor: pointer;
+  transition: transform 0.09s var(--ease-tactical), border-color 0.14s ease, color 0.14s ease;
+}
+
+.reload-btn svg {
+  opacity: 0.85;
+}
+
+.reload-btn:active {
+  transform: scale(0.93);
+  border-color: rgba(26, 200, 237, 0.72);
+  color: var(--shotto-ice);
+}
+
+/* Tactical Aperture Trigger (inspired by SHOTTO.GG reticle — light, lethal, unmistakable) */
+.fire-btn {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 148, 66, 0.88);
+  background: radial-gradient(
+    circle at 38% 30%,
+    rgba(255, 134, 43, 0.86) 0%,
+    rgba(239, 103, 20, 0.78) 52%,
+    rgba(24, 13, 10, 0.84) 100%
+  );
+  color: var(--text-white);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  box-shadow:
+    0 8px 22px rgba(239, 103, 20, 0.34),
+    inset 0 1px 1px rgba(255, 255, 255, 0.32);
+  will-change: transform;
+  transition: transform 0.06s var(--ease-tactical);
+}
+
+.fire-btn-ring {
+  position: absolute;
+  inset: -6px;
+  border-radius: 999px;
+  border: 1px solid rgba(239, 103, 20, 0.56);
+  pointer-events: none;
+}
+
+.fire-tick {
+  position: absolute;
+  background: var(--shotto-orange);
+  border-radius: 1px;
+}
+
+.fire-tick--t {
+  width: 2px;
+  height: 6px;
+  top: -3px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.fire-tick--b {
+  width: 2px;
+  height: 6px;
+  bottom: -3px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.fire-tick--l {
+  width: 6px;
+  height: 2px;
+  left: -3px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.fire-tick--r {
+  width: 6px;
+  height: 2px;
+  right: -3px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.fire-btn-label {
+  font-family: var(--font-display);
+  font-size: 15.5px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  text-shadow: 0 1px 4px rgba(10, 6, 4, 0.85);
+}
+
+.fire-btn:active {
+  transform: scale(0.9);
+}
+
+/* ============================================================================
+ * PAGINA 5 & 6 — CINEMATIC OVERLAYS: ELIMINATO (WASTED) / VITTORIA / SCONFITTA
+ * ============================================================================ */
+
+.pvp-state-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 22;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px 0;
+  background:
+    radial-gradient(ellipse 68% 42% at 50% 48%, rgba(239, 103, 20, 0.2) 0%, transparent 62%),
+    radial-gradient(circle at 50% 50%, rgba(10, 14, 23, 0.78) 0%, rgba(6, 10, 18, 0.92) 100%);
+}
+
+/* Victory: Leonida Sunset Top Glow + Electric Ocean Bottom Reflection */
+.pvp-state-overlay.state-victory {
+  background:
+    radial-gradient(ellipse 74% 46% at 50% 24%, rgba(255, 177, 86, 0.26) 0%, rgba(239, 103, 20, 0.14) 44%, transparent 72%),
+    radial-gradient(ellipse 70% 44% at 50% 82%, rgba(26, 200, 237, 0.18) 0%, transparent 68%),
+    rgba(7, 11, 19, 0.9);
+}
+
+/* Defeat: Cold Obsidian Steel + Restrained Deep Ember */
+.pvp-state-overlay.state-defeat {
+  background:
+    radial-gradient(ellipse 70% 44% at 50% 34%, rgba(16, 86, 168, 0.2) 0%, transparent 62%),
+    radial-gradient(ellipse 60% 40% at 50% 66%, rgba(184, 60, 7, 0.18) 0%, transparent 64%),
+    rgba(6, 10, 18, 0.92);
+}
+
+.pvp-cinematic-band {
+  position: relative;
+  width: 100%;
+  padding: 30px 22px 28px;
+  background: linear-gradient(
+    180deg,
+    rgba(10, 14, 23, 0.9) 0%,
+    rgba(15, 22, 36, 0.95) 50%,
+    rgba(10, 14, 23, 0.9) 100%
+  );
+  box-shadow: 0 28px 64px rgba(0, 0, 0, 0.72);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+/* Razor-sharp 1.5px edge-to-edge gradient hairlines */
+.pvp-cinematic-band::before,
+.pvp-cinematic-band::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  pointer-events: none;
+}
+
+.pvp-cinematic-band::before {
+  top: 0;
+  background: linear-gradient(90deg, transparent 0%, #ef6714 28%, #ff3b1f 50%, #ef6714 72%, transparent 100%);
+}
+
+.pvp-cinematic-band::after {
+  bottom: 0;
+  background: linear-gradient(90deg, transparent 0%, #ef6714 28%, #ff3b1f 50%, #ef6714 72%, transparent 100%);
+}
+
+/* Victory Hairlines: Sunset Gold top, Electric Ocean Cyan bottom */
+.pvp-state-overlay.state-victory .pvp-cinematic-band::before {
+  background: linear-gradient(90deg, transparent 0%, #ffb156 30%, #fff1cc 50%, #ef6714 70%, transparent 100%);
+}
+
+.pvp-state-overlay.state-victory .pvp-cinematic-band::after {
+  background: linear-gradient(90deg, transparent 0%, #0ea5e9 30%, #1ac8ed 50%, #0ea5e9 70%, transparent 100%);
+}
+
+/* Defeat Hairlines: Muted Ember top, Steel Slate bottom */
+.pvp-state-overlay.state-defeat .pvp-cinematic-band::before {
+  background: linear-gradient(90deg, transparent 0%, rgba(239, 103, 20, 0.62) 50%, transparent 100%);
+}
+
+.pvp-state-overlay.state-defeat .pvp-cinematic-band::after {
+  background: linear-gradient(90deg, transparent 0%, rgba(26, 200, 237, 0.36) 50%, transparent 100%);
+}
+
+.pvp-state-kicker {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  color: var(--shotto-sunset);
+}
+
+.pvp-state-overlay.state-victory .pvp-state-kicker {
+  color: var(--shotto-blue);
+}
+
+.pvp-state-overlay.state-defeat .pvp-state-kicker {
+  color: var(--text-secondary);
+}
+
+/* Monumental GTA VI-style Condensed Italic Display Title */
+.pvp-state-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(46px, 13vw, 68px);
+  font-weight: 900;
+  font-style: italic;
+  letter-spacing: 0.06em;
+  line-height: 0.94;
+  text-transform: uppercase;
+  color: #ff4720;
+  /* Signature controlled Blue/Orange chromatic split */
+  text-shadow:
+    -2px 0 rgba(26, 200, 237, 0.68),
+    2px 0 rgba(239, 103, 20, 0.88),
+    0 6px 26px rgba(239, 103, 20, 0.42);
+}
+
+.pvp-state-overlay.state-victory .pvp-state-title {
+  background: var(--grad-victory-title);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  text-shadow: none;
+  filter: drop-shadow(0 6px 22px rgba(239, 103, 20, 0.46));
+}
+
+.pvp-state-overlay.state-defeat .pvp-state-title {
+  background: linear-gradient(180deg, #f1f6fc 0%, #aec0d8 55%, #667c9b 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  text-shadow: none;
+  filter: drop-shadow(0 4px 18px rgba(184, 60, 7, 0.36));
+}
+
+.pvp-state-countdown {
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  margin-top: 2px;
+}
+
+.pvp-respawn-bar-wrap {
+  width: min(240px, 72vw);
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(210, 232, 255, 0.14);
+  overflow: hidden;
+  margin: 3px 0 4px;
+}
+
+.pvp-respawn-bar {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--grad-duel-hairline);
+  transform-origin: left center;
+  transform: scaleX(1);
+  will-change: transform;
+  transition: transform 0.12s linear;
+}
+
+.pvp-state-detail {
+  margin: 2px 0 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  letter-spacing: 0.06em;
+}
+
+.pvp-state-overlay.state-victory .pvp-state-detail,
+.pvp-state-overlay.state-defeat .pvp-state-detail {
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--text-primary);
+}
+
+.pvp-state-actions {
+  width: min(320px, 86vw);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 14px;
+}
+
+/* ============================================================================
+ * PAGINA 1, 2 & 3 — UNIFIED NON-SCROLLABLE 1v1 LOBBY (LEONIDA DUSK CHASSIS)
+ * ============================================================================ */
+
+.lobby-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  padding: max(12px, env(safe-area-inset-top)) 14px max(14px, env(safe-area-inset-bottom));
+  /* Leonida Dusk Atmospheric Gradient: Ocean Blue top-left × Sunset Orange bottom-right */
+  background:
+    radial-gradient(ellipse 68% 52% at 10% 8%, rgba(26, 200, 237, 0.16), transparent 64%),
+    radial-gradient(ellipse 68% 52% at 90% 92%, rgba(239, 103, 20, 0.16), transparent 64%),
+    radial-gradient(circle at 50% 50%, #0e1524 0%, #0a0e17 74%);
+  touch-action: none;
+}
+
+/* Subtle tactical optical reticle grid (2.5% opacity — evokes precision lens without noise) */
+.lobby-backdrop-glow {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(210, 232, 255, 0.028) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(210, 232, 255, 0.028) 1px, transparent 1px);
+  background-size: 48px 48px;
+  background-position: center center;
+}
+
+/* Console Tactile Chassis */
+.lobby-card {
+  position: relative;
+  z-index: 1;
+  width: min(412px, 100%);
+  max-height: 100%;
+  background: linear-gradient(175deg, rgba(16, 23, 38, 0.94) 0%, rgba(10, 14, 23, 0.98) 100%);
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+  padding: 20px 18px 17px;
+  box-shadow:
+    0 28px 68px rgba(0, 0, 0, 0.76),
+    inset 0 1px 0 rgba(210, 232, 255, 0.07);
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  overflow: hidden;
+}
+
+/* Razor-thin 2px Top Optical Hairline: Electric Blue -> Optical White -> Flame Orange */
+.lobby-accent-strip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--grad-duel-hairline);
+}
+
+/* Micro Optical Corner Ticks (direct echo of the 4 scope segments in SHOTTO.GG) */
+.chassis-corner {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  pointer-events: none;
+}
+
+.chassis-corner--tl {
+  top: 7px;
+  left: 7px;
+  border-top: 1.5px solid rgba(26, 200, 237, 0.48);
+  border-left: 1.5px solid rgba(26, 200, 237, 0.48);
+}
+
+.chassis-corner--bl {
+  bottom: 7px;
+  left: 7px;
+  border-bottom: 1.5px solid rgba(26, 200, 237, 0.4);
+  border-left: 1.5px solid rgba(26, 200, 237, 0.4);
+}
+
+.chassis-corner--tr {
+  top: 7px;
+  right: 7px;
+  border-top: 1.5px solid rgba(239, 103, 20, 0.48);
+  border-right: 1.5px solid rgba(239, 103, 20, 0.48);
+}
+
+.chassis-corner--br {
+  bottom: 7px;
+  right: 7px;
+  border-bottom: 1.5px solid rgba(239, 103, 20, 0.4);
+  border-right: 1.5px solid rgba(239, 103, 20, 0.4);
+}
+
+/* Hero Header: centered title-screen composition when close button is hidden */
+.lobby-head {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  padding-top: 2px;
+}
+
+.lobby-overlay.is-room-active .lobby-head,
+.lobby-head:has(#btn-lobby-close:not(.hidden)) {
+  justify-content: space-between;
+}
+
+.lobby-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lobby-overlay.is-room-active .lobby-brand,
+.lobby-head:has(#btn-lobby-close:not(.hidden)) .lobby-brand {
+  align-items: flex-start;
+}
+
+.brand-heading {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  line-height: 0;
+}
+
+.brand-logo {
+  display: block;
+  height: 44px;
+  width: auto;
+  max-width: 100%;
+  filter:
+    drop-shadow(0 2px 10px rgba(26, 200, 237, 0.22))
+    drop-shadow(0 2px 14px rgba(239, 103, 20, 0.16));
+  pointer-events: none;
+}
+
+.lobby-tagline {
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.28em;
+  color: var(--text-secondary);
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.lobby-overlay.is-room-active .lobby-tagline,
+.lobby-head:has(#btn-lobby-close:not(.hidden)) .lobby-tagline {
+  display: none;
+}
+
+/* Compact iOS non-Safari Alert Banner */
+.warn-box {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(239, 103, 20, 0.11);
+  border: 1px solid rgba(239, 103, 20, 0.28);
+  border-left: 3px solid var(--shotto-orange);
+  color: #ffe2c8;
+}
+
+.warn-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--shotto-sunset);
+}
+
+/* PAGINA 2 — Incoming Duel Dispatch Banner */
+.invite-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: linear-gradient(
+    90deg,
+    rgba(26, 200, 237, 0.14) 0%,
+    rgba(15, 22, 36, 0.88) 50%,
+    rgba(239, 103, 20, 0.15) 100%
+  );
+  border: 1px solid rgba(26, 200, 237, 0.42);
+  border-right-color: rgba(239, 103, 20, 0.45);
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: var(--shotto-ice);
+}
+
+.invite-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--shotto-blue);
+  box-shadow: 0 0 8px rgba(26, 200, 237, 0.85);
+  animation: beaconPulse 1.4s ease-in-out infinite;
+}
+
+@keyframes beaconPulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.lobby-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.lobby-join-block {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+/* PAGINA 2 Priority Inversion: Promote Join CTA to top & demote Create to secondary */
+.lobby-panel.invite-mode .lobby-join-block {
+  flex-direction: column-reverse;
+}
+
+.lobby-panel.invite-mode #btn-lobby-create {
+  background: rgba(210, 232, 255, 0.05);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  text-shadow: none;
+  box-shadow: none;
+}
+
+.lobby-panel.invite-mode .room-code-input {
+  border-color: rgba(239, 103, 20, 0.55);
+}
+
+.lobby-panel.invite-mode .lobby-join-btn {
+  background: var(--grad-flame);
+  color: var(--text-white);
+  text-shadow: 0 1px 3px rgba(40, 12, 0, 0.45);
+  box-shadow:
+    0 10px 24px rgba(239, 103, 20, 0.36),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34);
+}
+
+/* Operator Identity Input */
+.lobby-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lobby-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  color: var(--text-secondary);
+}
+
+.field-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--shotto-blue);
+}
+
+.lobby-field input {
+  width: 100%;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid rgba(210, 232, 255, 0.15);
+  background: var(--bg-input);
+  color: var(--text-white);
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.lobby-field input::placeholder {
+  color: var(--text-muted);
+}
+
+.lobby-field input:focus {
+  border-color: var(--shotto-blue);
+  box-shadow: 0 0 0 3px rgba(26, 200, 237, 0.15);
+}
+
+.lobby-action-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lobby-action-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+/* Shared Leonida Tactile Buttons */
+.shotto-btn {
+  width: 100%;
+  padding: 13px 18px;
+  border-radius: 12px;
+  border: none;
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  cursor: pointer;
+  will-change: transform;
+  transition: transform 0.08s var(--ease-tactical), opacity 0.15s ease, border-color 0.15s ease;
+}
+
+.shotto-btn:active {
+  transform: scale(0.97);
+}
+
+.shotto-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+  transform: none;
+}
+
+/* High-Energy Leonida Flame Orange CTA */
+.shotto-btn--primary {
+  background: var(--grad-flame);
+  color: var(--text-white);
+  text-shadow: 0 1px 3px rgba(42, 12, 0, 0.45);
+  box-shadow:
+    0 10px 26px rgba(239, 103, 20, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.34);
+}
+
+.shotto-btn--primary:disabled {
+  background: rgba(210, 232, 255, 0.06);
+  border: 1px solid rgba(210, 232, 255, 0.16);
+  color: var(--text-secondary);
+  text-shadow: none;
+  box-shadow: none;
+  opacity: 0.82;
+}
+
+/* Electric Ocean Cyan Action CTA (WCAG AAA dark text on luminous cyan) */
+.shotto-btn--cyan {
+  background: var(--grad-ocean);
+  color: #06101c;
+  box-shadow:
+    0 8px 22px rgba(26, 200, 237, 0.26),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42);
+}
+
+.shotto-btn--glass {
+  background: rgba(210, 232, 255, 0.07);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+}
+
+.shotto-btn--ghost {
+  background: transparent;
+  border: 1px solid rgba(210, 232, 255, 0.14);
+  color: var(--text-secondary);
+  font-size: 14.5px;
+  padding: 10px 16px;
+}
+
+.shotto-btn--ghost:active {
+  border-color: rgba(239, 103, 20, 0.42);
+  color: var(--text-primary);
+}
+
+.lobby-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  color: var(--text-muted);
+}
+
+.lobby-divider::before,
+.lobby-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(210, 232, 255, 0.14), transparent);
+}
+
+.lobby-join-row {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+
+.room-code-input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(26, 200, 237, 0.34);
+  background: var(--bg-input);
+  color: var(--text-white);
+  font-family: var(--font-mono);
+  font-size: 19px;
+  font-weight: 800;
+  letter-spacing: 0.24em;
+  text-align: center;
+  text-transform: uppercase;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.room-code-input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.7;
+}
+
+.room-code-input:focus {
+  border-color: var(--shotto-blue);
+  box-shadow: 0 0 0 3px rgba(26, 200, 237, 0.15);
+}
+
+.lobby-panel.invite-mode .room-code-input:focus {
+  border-color: var(--shotto-orange);
+  box-shadow: 0 0 0 3px rgba(239, 103, 20, 0.18);
+}
+
+.lobby-join-btn {
+  width: auto;
+  flex-shrink: 0;
+  padding: 11px 20px;
+}
+
+/* ============================================================================
+ * PAGINA 3 — 1v1 FACE-OFF ROSTER (BLUE CORNER VS ORANGE CORNER) & QR STAGE
+ * ============================================================================ */
+
+.lobby-roster {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 8px;
+}
+
+.roster-slot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 11px;
+  background: rgba(7, 11, 19, 0.8);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+/* Blue Corner (HOST) */
+.roster-slot--host.roster-slot--ready {
+  border-color: rgba(26, 200, 237, 0.38);
+  border-left: 2.5px solid var(--shotto-blue);
+  background: rgba(26, 200, 237, 0.08);
+}
+
+.roster-slot--host .roster-dot {
+  background: var(--shotto-blue);
+  box-shadow: 0 0 8px rgba(26, 200, 237, 0.85);
+}
+
+.roster-slot--host .roster-role {
+  color: var(--shotto-blue);
+}
+
+/* Orange Corner (AVVERSARIO / GUEST) */
+.roster-slot--guest {
+  flex-direction: row-reverse;
+  text-align: right;
+}
+
+.roster-slot--guest.roster-slot--waiting {
+  border-style: dashed;
+  border-color: rgba(210, 232, 255, 0.16);
+  background: rgba(7, 11, 19, 0.56);
+}
+
+.roster-slot--guest.roster-slot--waiting .roster-dot {
+  background: var(--text-muted);
+  animation: beaconPulse 1.8s ease-in-out infinite;
+}
+
+.roster-slot--guest.roster-slot--waiting .roster-info strong {
+  color: var(--text-secondary);
+  font-weight: 700;
+}
+
+.roster-slot--guest.roster-slot--joining {
+  border-color: rgba(255, 177, 86, 0.45);
+  border-right: 2.5px solid var(--shotto-amber);
+  background: rgba(255, 140, 43, 0.09);
+}
+
+.roster-slot--guest.roster-slot--joining .roster-dot {
+  background: var(--shotto-amber);
+  box-shadow: 0 0 8px rgba(255, 177, 86, 0.85);
+  animation: beaconPulse 0.9s ease-in-out infinite;
+}
+
+.roster-slot--guest.roster-slot--ready {
+  border-color: rgba(239, 103, 20, 0.48);
+  border-right: 2.5px solid var(--shotto-orange);
+  background: rgba(239, 103, 20, 0.12);
+}
+
+.roster-slot--guest.roster-slot--ready .roster-dot {
+  background: var(--shotto-orange);
+  box-shadow: 0 0 9px rgba(239, 103, 20, 0.9);
+}
+
+.roster-slot--guest.roster-slot--ready .roster-role {
+  color: var(--shotto-sunset);
+}
+
+.roster-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--text-muted);
+}
+
+.roster-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.roster-role {
+  font-family: var(--font-display);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  color: var(--text-muted);
+  line-height: 1.1;
+}
+
+.roster-info strong {
+  font-family: var(--font-display);
+  font-size: 15.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  color: var(--text-white);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Sharp Metallic VS Divider Badge */
+.roster-vs {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: linear-gradient(135deg, rgba(26, 200, 237, 0.14) 0%, rgba(239, 103, 20, 0.18) 100%);
+  border: 1px solid rgba(210, 232, 255, 0.16);
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 900;
+  font-style: italic;
+  letter-spacing: 0.08em;
+  color: var(--shotto-sunset);
+}
+
+/* Tactical Optical QR Stage */
+.qr-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(7, 11, 19, 0.72);
+  border: 1px solid var(--border-subtle);
+}
+
+/* Optical 4-Corner Scope Frame around the Pure White QR Zone */
+.qr-reticle-wrap {
+  position: relative;
+  padding: 7px;
+  display: grid;
+  place-items: center;
+}
+
+.qr-bracket {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+
+.qr-bracket--tl {
+  top: 0;
+  left: 0;
+  border-top: 2px solid var(--shotto-blue);
+  border-left: 2px solid var(--shotto-blue);
+}
+
+.qr-bracket--bl {
+  bottom: 0;
+  left: 0;
+  border-bottom: 2px solid var(--shotto-blue);
+  border-left: 2px solid var(--shotto-blue);
+}
+
+.qr-bracket--tr {
+  top: 0;
+  right: 0;
+  border-top: 2px solid var(--shotto-orange);
+  border-right: 2px solid var(--shotto-orange);
+}
+
+.qr-bracket--br {
+  bottom: 0;
+  right: 0;
+  border-bottom: 2px solid var(--shotto-orange);
+  border-right: 2px solid var(--shotto-orange);
+}
+
+.qr-frame {
+  padding: 7px;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.56);
+  display: grid;
+  place-items: center;
+}
+
+#lobby-qr-canvas {
+  display: block;
+  width: clamp(114px, 21dvh, 156px);
+  height: clamp(114px, 21dvh, 156px);
+  border-radius: 4px;
+}
+
+.qr-code-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--bg-obsidian);
+  border: 1px solid var(--border-subtle);
+}
+
+.qr-code-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.qr-label {
+  font-family: var(--font-display);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  color: var(--text-muted);
+}
+
+.room-code-big {
+  font-family: var(--font-mono);
+  font-size: 24px;
+  font-weight: 900;
+  letter-spacing: 0.24em;
+  color: var(--shotto-blue);
+  line-height: 1.05;
+  text-shadow: 0 0 10px rgba(26, 200, 237, 0.32);
+}
+
+.copy-link-btn {
+  padding: 9px 13px;
+  border-radius: 9px;
+  border: 1px solid rgba(26, 200, 237, 0.42);
+  background: rgba(26, 200, 237, 0.12);
+  color: var(--shotto-ice);
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform 0.08s var(--ease-tactical), background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.copy-link-btn:active {
+  transform: scale(0.95);
+  background: rgba(26, 200, 237, 0.24);
+}
+
+.copy-link-btn.is-copied {
+  background: var(--shotto-blue);
+  border-color: var(--shotto-blue);
+  color: #06101c;
+}
+
+.lobby-room-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+/* Live Status Readout with Discreet Animated Busy Indicator */
+.lobby-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: center;
+  color: var(--shotto-ice);
+  line-height: 1.3;
+}
+
+.lobby-status.is-busy::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--shotto-blue);
+  box-shadow: 0 0 8px rgba(26, 200, 237, 0.85);
+  animation: beaconPulse 0.9s ease-in-out infinite;
+}
+
+.lobby-status:empty {
+  display: none;
+}
+
+/* ============================================================================
+ * RESPONSIVE & COMPACT VIEWPORT TUNING (ZERO SCROLL ON EVERY 100dvh DEVICE)
+ * ============================================================================ */
+
+@media (max-width: 600px) {
+  .hud-top {
+    gap: 6px;
+  }
+
+  .hud-micro-btn,
+  .hud-top-spacer {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+  }
+
+  .duel-hud {
+    padding: 4px 9px 5px;
+    gap: 7px;
+    border-radius: 9px;
+  }
+
+  .duel-name {
+    font-size: 11.5px;
+  }
+
+  .duel-hp-num {
+    font-size: 10px;
+  }
+
+  .duel-score {
+    font-size: 19px;
+  }
+
+  .hp-track {
+    height: 4px;
+  }
+
+  .hud-bottom {
+    gap: 8px;
+  }
+
+  .ammo-pill {
+    height: 38px;
+    padding: 0 9px 0 10px;
+  }
+
+  .ammo-current {
+    font-size: 21px;
+  }
+
+  .reload-btn {
+    height: 38px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .fire-btn {
+    width: 74px;
+    height: 74px;
+  }
+
+  .fire-btn-label {
+    font-size: 14.5px;
+  }
+
+  .lobby-card {
+    padding: 17px 15px 15px;
+    border-radius: 16px;
+    gap: 11px;
+  }
+
+  .lobby-panel,
+  .lobby-join-block {
+    gap: 11px;
+  }
+
+  .brand-logo {
+    height: 38px;
+  }
+
+  .room-code-big {
+    font-size: 22px;
+  }
+}
+
+@media (max-height: 720px) {
+  .lobby-overlay {
+    padding: max(8px, env(safe-area-inset-top)) 12px max(10px, env(safe-area-inset-bottom));
+  }
+
+  .lobby-card {
+    padding: 14px 14px 12px;
+    gap: 9px;
+  }
+
+  .lobby-panel,
+  .lobby-join-block {
+    gap: 9px;
+  }
+
+  .brand-logo {
+    height: 34px;
+  }
+
+  .roster-slot {
+    padding: 7px 9px;
+  }
+
+  .roster-info strong {
+    font-size: 14.5px;
+  }
+
+  .qr-stage {
+    padding: 9px;
+    gap: 7px;
+  }
+
+  .qr-reticle-wrap {
+    padding: 5px;
+  }
+
+  .qr-frame {
+    padding: 6px;
+  }
+
+  #lobby-qr-canvas {
+    width: clamp(104px, 19.5dvh, 140px);
+    height: clamp(104px, 19.5dvh, 140px);
+  }
+
+  .qr-code-bar {
+    padding: 6px 10px;
+  }
+
+  .room-code-big {
+    font-size: 20px;
+  }
+
+  .lobby-room-actions {
+    gap: 6px;
+  }
+
+  .shotto-btn {
+    padding: 11px 16px;
+    font-size: 16px;
+  }
+
+  .shotto-btn--ghost {
+    padding: 9px 14px;
+    font-size: 14px;
+  }
+}
+
+@media (max-height: 680px) {
+  .lobby-tagline {
+    display: none;
+  }
+}
+
+@media (max-width: 330px) {
+  .lobby-join-row {
+    flex-direction: column;
+  }
+
+  .lobby-join-btn {
+    width: 100%;
+  }
+}
