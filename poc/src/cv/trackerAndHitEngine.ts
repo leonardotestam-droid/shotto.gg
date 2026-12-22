@@ -1,21 +1,27 @@
 import {
   applyHomography,
   computeGyroHomography,
+  computeGyroHomographyFromAngles,
+  estimateVerticalFovDeg,
   invertMat3,
   subtractEgoMotionVelocity,
 } from './homography';
 import { computeIoU } from './yoloParsers';
 import type {
+  BBoxNorm,
   HitEvaluation,
   HitZone,
   ImuSample,
   Keypoints17,
+  MaskAnatomyProfile,
+  MaskOcclusionProfile,
   PersonInstance,
   PersonMask,
   TrackedTarget,
 } from './types';
 
-export const MASK_HIT_THRESHOLD = 0.58;
+/** Calibrated bilinear sub-pixel foreground threshold (0.48 preserves distant 6-15m targets without sofa bleed). */
+export const MASK_HIT_THRESHOLD = 0.48;
 export const KEYPOINT_CONF_THRESHOLD = 0.40;
 export const BASE_WEAPON_DAMAGE = 34;
 
@@ -31,16 +37,37 @@ export const ZONE_MULTIPLIERS: Record<HitZone, number> = {
   LIMB: 0.6,
 };
 
+/**
+ * Smooth bilinear sub-pixel mask sampler over continuous normalized UV coordinates `[0..1]`.
+ * Eliminates nearest-neighbor quantization dropouts on distant 3-5 px heads/arms.
+ */
+export function sampleMaskUVBilinear(mask: PersonMask, u: number, v: number): number {
+  if (u < 0 || u > 1 || v < 0 || v > 1 || mask.width <= 0 || mask.height <= 0) return 0;
+  const fx = u * mask.width - 0.5;
+  const fy = v * mask.height - 0.5;
+  const x0 = Math.max(0, Math.min(mask.width - 1, Math.floor(fx)));
+  const y0 = Math.max(0, Math.min(mask.height - 1, Math.floor(fy)));
+  const x1 = Math.min(mask.width - 1, x0 + 1);
+  const y1 = Math.min(mask.height - 1, y0 + 1);
+  const wx = Math.max(0, Math.min(1, fx - x0));
+  const wy = Math.max(0, Math.min(1, fy - y0));
+
+  const data = mask.data;
+  const r0 = y0 * mask.width;
+  const r1 = y1 * mask.width;
+  const top = data[r0 + x0] * (1 - wx) + data[r0 + x1] * wx;
+  const bot = data[r1 + x0] * (1 - wx) + data[r1 + x1] * wx;
+  return top * (1 - wy) + bot * wy;
+}
+
+/** Primary UV mask sampler (bilinear sub-pixel accurate). */
 export function sampleMaskUV(mask: PersonMask, u: number, v: number): number {
-  if (u < 0 || u > 1 || v < 0 || v > 1) return 0;
-  const x = Math.min(mask.width - 1, Math.max(0, Math.round(u * (mask.width - 1))));
-  const y = Math.min(mask.height - 1, Math.max(0, Math.round(v * (mask.height - 1))));
-  return mask.data[y * mask.width + x];
+  return sampleMaskUVBilinear(mask, u, v);
 }
 
 /**
- * Resolution-adaptive 5-Point Stencil Mask Gate (center + 4 orthogonal offsets).
- * Keeps physical safety radius constant (~3-4 screen px) across both 160px and 320px masks.
+ * Resolution-adaptive 5-Point Bilinear Stencil Mask Gate (center + 4 orthogonal offsets).
+ * Keeps physical safety radius constant across 160px mobile and 320px desktop masks.
  */
 export function sample5PointMaskStencil(
   mask: PersonMask,
@@ -49,15 +76,15 @@ export function sample5PointMaskStencil(
   offsetMaskPx?: number,
   threshold = MASK_HIT_THRESHOLD,
 ): number {
-  const autoOffset = offsetMaskPx ?? Math.max(1.2, Math.max(mask.width, mask.height) / 145);
+  const autoOffset = offsetMaskPx ?? Math.max(1.0, Math.max(mask.width, mask.height) / 155);
   const du = autoOffset / Math.max(1, mask.width);
   const dv = autoOffset / Math.max(1, mask.height);
   let hits = 0;
-  if (sampleMaskUV(mask, u, v) >= threshold) hits++;
-  if (sampleMaskUV(mask, u - du, v) >= threshold) hits++;
-  if (sampleMaskUV(mask, u + du, v) >= threshold) hits++;
-  if (sampleMaskUV(mask, u, v - dv) >= threshold) hits++;
-  if (sampleMaskUV(mask, u, v + dv) >= threshold) hits++;
+  if (sampleMaskUVBilinear(mask, u, v) >= threshold) hits++;
+  if (sampleMaskUVBilinear(mask, u - du, v) >= threshold) hits++;
+  if (sampleMaskUVBilinear(mask, u + du, v) >= threshold) hits++;
+  if (sampleMaskUVBilinear(mask, u, v - dv) >= threshold) hits++;
+  if (sampleMaskUVBilinear(mask, u, v + dv) >= threshold) hits++;
   return hits;
 }
 
@@ -74,8 +101,493 @@ export function applyMaskGatingToKeypoints(
   return keypoints.map((kp) => ({
     ...kp,
     maskGatedValid:
-      kp.conf >= kpConfThreshold && sampleMaskUV(mask, kp.x, kp.y) >= maskThreshold,
+      kp.conf >= kpConfThreshold && sampleMaskUVBilinear(mask, kp.x, kp.y) >= maskThreshold,
   }));
+}
+
+/**
+ * Extracts real contour-based anatomical landmarks directly from the exposed silhouette mask
+ * in < 0.05 ms (replaces crude fixed-percentage bbox cuts on mobile seg-only mode!).
+ *
+ * Automatically detects:
+ *  - Actual head dome centroid `headCx` (immune to an outstretched arm shifting bbox center!)
+ *  - Local width minimum at the neck (`neckV`) right above the shoulder expansion (`shoulderV`)
+ *  - Core torso axis (`torsoCx`) and core torso width (`torsoHalfW`), separating arms/legs as LIMB.
+ */
+export function extractMaskAnatomyProfile(
+  mask: PersonMask,
+  bbox: BBoxNorm,
+  isPartiallyOccluded: boolean,
+): MaskAnatomyProfile {
+  const mw = mask.width;
+  const mh = mask.height;
+  const data = mask.data;
+
+  const x0 = Math.max(0, Math.floor(bbox.x * mw));
+  const x1 = Math.min(mw - 1, Math.ceil((bbox.x + bbox.w) * mw));
+  const y0 = Math.max(0, Math.floor(bbox.y * mh));
+  const y1 = Math.min(mh - 1, Math.ceil((bbox.y + bbox.h) * mh));
+  const rows = Math.max(1, y1 - y0 + 1);
+
+  const rowW = new Float32Array(rows);
+  const rowCx = new Float32Array(rows);
+  const rowCnt = new Int32Array(rows);
+
+  let topVisR = -1;
+  let botVisR = -1;
+
+  for (let r = 0; r < rows; r++) {
+    const my = y0 + r;
+    const base = my * mw;
+    let minX = mw;
+    let maxX = -1;
+    let sumX = 0;
+    let cnt = 0;
+    for (let mx = x0; mx <= x1; mx++) {
+      if (data[base + mx] >= 0.45) {
+        if (mx < minX) minX = mx;
+        if (mx > maxX) maxX = mx;
+        sumX += mx + 0.5;
+        cnt++;
+      }
+    }
+    if (cnt > 0) {
+      rowW[r] = maxX - minX + 1;
+      rowCx[r] = sumX / cnt;
+      rowCnt[r] = cnt;
+      if (topVisR < 0) topVisR = r;
+      botVisR = r;
+    }
+  }
+
+  // Fallback if mask is empty inside bbox
+  if (topVisR < 0 || botVisR < topVisR) {
+    const cx = bbox.x + bbox.w * 0.5;
+    const neckV = bbox.y + bbox.h * (isPartiallyOccluded ? 0.36 : 0.22);
+    return {
+      headCx: cx,
+      headCy: bbox.y + (neckV - bbox.y) * 0.5,
+      headRadiusU: bbox.w * 0.30,
+      headRadiusV: (neckV - bbox.y) * 0.55,
+      neckV,
+      shoulderV: Math.min(bbox.y + bbox.h, neckV + bbox.h * 0.08),
+      torsoCx: cx,
+      torsoHalfW: bbox.w * 0.34,
+      torsoBottomV: bbox.y + bbox.h * (isPartiallyOccluded ? 0.96 : 0.60),
+      topVisV: bbox.y,
+      botVisV: bbox.y + bbox.h,
+    };
+  }
+
+  const visH = Math.max(1, botVisR - topVisR + 1);
+
+  // 1. Locate head dome (top 5%..22% standing, 5%..36% peeking over cover)
+  const domeStartR = topVisR + Math.floor(visH * 0.03);
+  const domeEndR = Math.min(botVisR, topVisR + Math.max(1, Math.round(visH * (isPartiallyOccluded ? 0.34 : 0.19))));
+
+  let headSumX = 0;
+  let headWeight = 0;
+  let headPeakW = 0;
+  let headPeakR = domeStartR;
+
+  for (let r = domeStartR; r <= domeEndR; r++) {
+    if (rowCnt[r] <= 0) continue;
+    headSumX += rowCx[r] * rowCnt[r];
+    headWeight += rowCnt[r];
+    if (rowW[r] > headPeakW) {
+      headPeakW = rowW[r];
+      headPeakR = r;
+    }
+  }
+
+  const headCxPx = headWeight > 0 ? headSumX / headWeight : (x0 + x1 + 1) * 0.5;
+
+  // 2. Scan below head peak for shoulder expansion (width >= 1.30 * headPeakW) and local neck minimum
+  const shoulderSearchEnd = Math.min(
+    botVisR,
+    topVisR + Math.max(2, Math.round(visH * (isPartiallyOccluded ? 0.65 : 0.35))),
+  );
+  let shoulderR = -1;
+  if (headPeakW > 0) {
+    for (let r = headPeakR + 1; r <= shoulderSearchEnd; r++) {
+      if (rowCnt[r] <= 0) continue;
+      if (rowW[r] >= headPeakW * 1.30) {
+        shoulderR = r;
+        break;
+      }
+    }
+  }
+
+  let neckR: number;
+  if (shoulderR > headPeakR) {
+    // Neck is the narrowest row between head dome peak and shoulders!
+    let minW = Infinity;
+    neckR = Math.max(headPeakR + 1, shoulderR - 1);
+    for (let r = headPeakR + 1; r < shoulderR; r++) {
+      if (rowCnt[r] > 0 && rowW[r] <= minW) {
+        minW = rowW[r];
+        neckR = r;
+      }
+    }
+    const minNeckR = topVisR + Math.max(1, Math.round(visH * (isPartiallyOccluded ? 0.18 : 0.10)));
+    const maxNeckR = topVisR + Math.max(2, Math.round(visH * (isPartiallyOccluded ? 0.46 : 0.27)));
+    neckR = Math.max(minNeckR, Math.min(maxNeckR, neckR));
+  } else {
+    neckR = Math.min(botVisR, topVisR + Math.max(1, Math.round(visH * (isPartiallyOccluded ? 0.36 : 0.22))));
+    shoulderR = Math.min(botVisR, neckR + Math.max(1, Math.round(visH * 0.08)));
+  }
+
+  // 3. Core torso centroid & width (median across chest/waist rows resists outstretched arms!)
+  const torsoStartR = Math.min(botVisR, shoulderR);
+  const torsoEndR = isPartiallyOccluded
+    ? botVisR
+    : Math.min(botVisR, topVisR + Math.round(visH * 0.60));
+
+  const torsoCxs: number[] = [];
+  const torsoWs: number[] = [];
+  for (let r = torsoStartR; r <= torsoEndR; r++) {
+    if (rowCnt[r] <= 0) continue;
+    torsoCxs.push(rowCx[r]);
+    torsoWs.push(rowW[r]);
+  }
+  torsoCxs.sort((a, b) => a - b);
+  torsoWs.sort((a, b) => a - b);
+
+  const torsoCxPx =
+    torsoCxs.length > 0 ? torsoCxs[Math.floor(torsoCxs.length * 0.5)] : headCxPx;
+  const medianTorsoW =
+    torsoWs.length > 0 ? torsoWs[Math.floor(torsoWs.length * 0.45)] : bbox.w * mw * 0.68;
+
+  const topVisV = (y0 + topVisR) / mh;
+  const botVisV = (y0 + botVisR + 1) / mh;
+  const neckV = (y0 + neckR + 0.5) / mh;
+  const shoulderV = (y0 + shoulderR + 0.5) / mh;
+  const torsoBottomV = (y0 + torsoEndR + 1) / mh;
+
+  const headCx = headCxPx / mw;
+  const headCy = (topVisV + neckV) * 0.5;
+  // Head horizontal radius adapts to real head dome width (generous enough for distant 3-4px heads!)
+  const rawHeadHalfU = (Math.max(2.2, headPeakW) * 0.66) / mw;
+  const headRadiusU = Math.max(rawHeadHalfU, Math.min(bbox.w * 0.34, 0.014));
+  const headRadiusV = Math.max(0.012, (neckV - topVisV) * 0.56);
+
+  const torsoCx = torsoCxPx / mw;
+  const torsoHalfW = Math.min(bbox.w * 0.38, Math.max((medianTorsoW * 0.46) / mw, headRadiusU * 1.15));
+
+  return {
+    headCx,
+    headCy,
+    headRadiusU,
+    headRadiusV,
+    neckV,
+    shoulderV,
+    torsoCx,
+    torsoHalfW,
+    torsoBottomV,
+    topVisV,
+    botVisV,
+  };
+}
+
+/**
+ * Geometric Physical Cover Analyzer (`analyzeMaskOcclusion`):
+ * Separates genuine physical cover (sofa, low wall, car hood, wall corner, pillar) from open air!
+ *
+ * - Bottom cover is detected ONLY when the silhouette fills >= 55% of torso width continuously down
+ *   to a razor-clean horizontal cut line (low bottom-Y variance) with occluded lower body.
+ *   Two standing legs with air between them NEVER trigger bottom cover.
+ * - Lateral cover is detected ONLY when a sharp vertical edge runs flush down the torso AND
+ *   asymmetric head/shoulder geometry (or occluded shoulder keypoint) confirms a real wall/pillar cut.
+ */
+export function analyzeMaskOcclusion(
+  mask: PersonMask,
+  bbox: BBoxNorm,
+  keypoints: Keypoints17 | null,
+  isPartiallyOccluded: boolean,
+): MaskOcclusionProfile {
+  const empty: MaskOcclusionProfile = {
+    hasBottomCover: false,
+    bottomCutV: null,
+    bottomSpanMinU: bbox.x,
+    bottomSpanMaxU: bbox.x + bbox.w,
+    bottomShadowMaxV: bbox.y + bbox.h,
+    hasLeftCover: false,
+    leftCutU: null,
+    hasRightCover: false,
+    rightCutU: null,
+    lateralSpanMinV: bbox.y,
+    lateralSpanMaxV: bbox.y + bbox.h,
+    lateralShadowWidthU: 0,
+  };
+
+  const mw = mask.width;
+  const mh = mask.height;
+  if (mw < 8 || mh < 8) return empty;
+  const data = mask.data;
+
+  const x0 = Math.max(0, Math.floor(bbox.x * mw));
+  const x1 = Math.min(mw - 1, Math.ceil((bbox.x + bbox.w) * mw));
+  const y0 = Math.max(0, Math.floor(bbox.y * mh));
+  const y1 = Math.min(mh - 1, Math.ceil((bbox.y + bbox.h) * mh));
+  const rows = Math.max(1, y1 - y0 + 1);
+
+  const rowLeft = new Int32Array(rows).fill(-1);
+  const rowRight = new Int32Array(rows).fill(-1);
+  const rowW = new Int32Array(rows);
+
+  let topVisR = -1;
+  let botVisR = -1;
+
+  for (let r = 0; r < rows; r++) {
+    const base = (y0 + r) * mw;
+    let l = -1;
+    let ri = -1;
+    for (let mx = x0; mx <= x1; mx++) {
+      if (data[base + mx] >= 0.45) {
+        if (l < 0) l = mx;
+        ri = mx;
+      }
+    }
+    if (l >= 0) {
+      rowLeft[r] = l;
+      rowRight[r] = ri;
+      rowW[r] = ri - l + 1;
+      if (topVisR < 0) topVisR = r;
+      botVisR = r;
+    }
+  }
+
+  if (topVisR < 0 || botVisR - topVisR < 3) return empty;
+  const visH = botVisR - topVisR + 1;
+
+  // Determine core torso horizontal span across rows [25%..85%] of visible height
+  const midStartR = topVisR + Math.floor(visH * 0.25);
+  const midEndR = Math.min(botVisR, topVisR + Math.floor(visH * 0.85));
+  const leftVals: number[] = [];
+  const rightVals: number[] = [];
+  const widthVals: number[] = [];
+
+  for (let r = midStartR; r <= midEndR; r++) {
+    if (rowLeft[r] < 0) continue;
+    leftVals.push(rowLeft[r]);
+    rightVals.push(rowRight[r]);
+    widthVals.push(rowW[r]);
+  }
+  if (widthVals.length < 2) return empty;
+
+  leftVals.sort((a, b) => a - b);
+  rightVals.sort((a, b) => a - b);
+  widthVals.sort((a, b) => a - b);
+
+  // Use inner 25th..75th torso span to ignore single outstretched arm spikes
+  const torsoMinX = leftVals[Math.floor(leftVals.length * 0.25)];
+  const torsoMaxX = rightVals[Math.floor(rightVals.length * 0.75)];
+  const torsoSpanCols = Math.max(1, torsoMaxX - torsoMinX + 1);
+
+  const botAbsY = y0 + botVisR;
+  const botVisV = (botAbsY + 1) / mh;
+
+  // --- A. Bottom Horizontal Cover Analysis (sofa, low wall, bench, car hood) ---
+  let hasBottomCover = false;
+  let bottomCutV: number | null = null;
+  let bottomSpanMinU = torsoMinX / mw;
+  let bottomSpanMaxU = (torsoMaxX + 1) / mw;
+  let bottomShadowMaxV = botVisV;
+
+  const lowerBodyOccludedCue =
+    isPartiallyOccluded || (bbox.w / Math.max(1e-4, bbox.h) > 0.62 && botVisV < 0.94);
+
+  if (lowerBodyOccludedCue && botAbsY < mh - 2) {
+    const colBottoms: number[] = [];
+    const tolY = Math.max(2.5, visH * 0.12);
+    const searchMinY = y0 + topVisR + Math.floor(visH * 0.40);
+
+    for (let mx = torsoMinX; mx <= torsoMaxX; mx++) {
+      let lowestY = -1;
+      for (let my = botAbsY; my >= searchMinY; my--) {
+        if (data[my * mw + mx] >= 0.45) {
+          lowestY = my;
+          break;
+        }
+      }
+      if (lowestY >= 0 && botAbsY - lowestY <= tolY) {
+        colBottoms.push(lowestY);
+      }
+    }
+
+    const fillRatio = colBottoms.length / torsoSpanCols;
+    if (fillRatio >= 0.55 && colBottoms.length >= 2) {
+      let sum = 0;
+      for (let i = 0; i < colBottoms.length; i++) sum += colBottoms[i];
+      const meanY = sum / colBottoms.length;
+      let varSum = 0;
+      for (let i = 0; i < colBottoms.length; i++) {
+        const d = colBottoms[i] - meanY;
+        varSum += d * d;
+      }
+      const stdY = Math.sqrt(varSum / colBottoms.length);
+      const maxAllowedStd = Math.max(1.8, visH * 0.09);
+
+      if (stdY <= maxAllowedStd) {
+        hasBottomCover = true;
+        bottomCutV = (meanY + 1) / mh;
+        bottomSpanMinU = torsoMinX / mw;
+        bottomSpanMaxU = (torsoMaxX + 1) / mw;
+        const coverExtendV = Math.min(0.28, bbox.h * 1.15);
+        bottomShadowMaxV = Math.min(1.0, bottomCutV + coverExtendV);
+      }
+    }
+  }
+
+  // --- B. Lateral Vertical Cover Analysis (wall corner, pillar, tree) ---
+  let hasLeftCover = false;
+  let leftCutU: number | null = null;
+  let hasRightCover = false;
+  let rightCutU: number | null = null;
+  const lateralSpanMinV = (y0 + topVisR) / mh;
+  const lateralSpanMaxV = botVisV;
+  const lateralShadowWidthU = Math.min(0.14, bbox.w * 0.55);
+
+  // Measure head-dome horizontal insets relative to torso edges to distinguish real vertical wall cuts
+  // from symmetric open-air silhouettes
+  const headEndR = Math.min(botVisR, topVisR + Math.max(1, Math.round(visH * (isPartiallyOccluded ? 0.30 : 0.18))));
+  let headMinX = mw;
+  let headMaxX = -1;
+  for (let r = topVisR; r <= headEndR; r++) {
+    if (rowLeft[r] >= 0) {
+      if (rowLeft[r] < headMinX) headMinX = rowLeft[r];
+      if (rowRight[r] > headMaxX) headMaxX = rowRight[r];
+    }
+  }
+
+  const minLeftX = leftVals[0];
+  const maxRightX = rightVals[rightVals.length - 1];
+  const boxSpanPx = Math.max(1, maxRightX - minLeftX + 1);
+
+  let kpLeftShoulderOccluded = false;
+  let kpRightShoulderOccluded = false;
+  if (keypoints && keypoints.length >= 17) {
+    // In image space, COCO right shoulder (idx 6) is usually on image-left when facing camera
+    const shA = keypoints[5];
+    const shB = keypoints[6];
+    const leftSh = shA.x <= shB.x ? shA : shB;
+    const rightSh = shA.x <= shB.x ? shB : shA;
+    if (!leftSh.maskGatedValid && rightSh.maskGatedValid) kpLeftShoulderOccluded = true;
+    if (!rightSh.maskGatedValid && leftSh.maskGatedValid) kpRightShoulderOccluded = true;
+  }
+
+  const headLeftInset = headMinX < mw ? (headMinX - minLeftX) / boxSpanPx : 0.2;
+  const headRightInset = headMaxX >= 0 ? (maxRightX - headMaxX) / boxSpanPx : 0.2;
+
+  // Check left edge sharpness
+  if (minLeftX > 1 && leftVals.length >= 4) {
+    const flushLeft = leftVals.filter((x) => x - minLeftX <= Math.max(1.5, boxSpanPx * 0.06));
+    const flushRatio = flushLeft.length / leftVals.length;
+    if (flushRatio >= 0.60) {
+      const meanL = flushLeft.reduce((a, b) => a + b, 0) / flushLeft.length;
+      const stdL = Math.sqrt(flushLeft.reduce((a, b) => a + (b - meanL) * (b - meanL), 0) / flushLeft.length);
+      const asymmetricEvidence =
+        kpLeftShoulderOccluded || (headLeftInset < 0.06 && headRightInset >= 0.12);
+      if (stdL <= Math.max(1.5, boxSpanPx * 0.08) && asymmetricEvidence) {
+        hasLeftCover = true;
+        leftCutU = meanL / mw;
+      }
+    }
+  }
+
+  // Check right edge sharpness
+  if (maxRightX < mw - 2 && rightVals.length >= 4) {
+    const flushRight = rightVals.filter((x) => maxRightX - x <= Math.max(1.5, boxSpanPx * 0.06));
+    const flushRatio = flushRight.length / rightVals.length;
+    if (flushRatio >= 0.60) {
+      const meanR = flushRight.reduce((a, b) => a + b, 0) / flushRight.length;
+      const stdR = Math.sqrt(flushRight.reduce((a, b) => a + (b - meanR) * (b - meanR), 0) / flushRight.length);
+      const asymmetricEvidence =
+        kpRightShoulderOccluded || (headRightInset < 0.06 && headLeftInset >= 0.12);
+      if (stdR <= Math.max(1.5, boxSpanPx * 0.08) && asymmetricEvidence) {
+        hasRightCover = true;
+        rightCutU = (meanR + 1) / mw;
+      }
+    }
+  }
+
+  return {
+    hasBottomCover,
+    bottomCutV,
+    bottomSpanMinU,
+    bottomSpanMaxU,
+    bottomShadowMaxV,
+    hasLeftCover,
+    leftCutU,
+    hasRightCover,
+    rightCutU,
+    lateralSpanMinV,
+    lateralSpanMaxV,
+    lateralShadowWidthU,
+  };
+}
+
+/**
+ * Checks whether a missed reticle point `(cvU, cvV)` lies directly inside the projected physical
+ * cover shadow of an active occlusion cut (or grazing its boundary).
+ * Open air beside the head, under arms, or between legs ALWAYS returns `false` -> `MISS`!
+ */
+export function isPointBlockedByPhysicalCover(
+  cvU: number,
+  cvV: number,
+  rawMaskVal: number,
+  mask: PersonMask,
+  occl: MaskOcclusionProfile,
+): boolean {
+  const epsU = Math.max(2 / Math.max(1, mask.width), 0.008);
+  const epsV = Math.max(2 / Math.max(1, mask.height), 0.008);
+
+  if (occl.hasBottomCover && occl.bottomCutV !== null) {
+    const inBottomX = cvU >= occl.bottomSpanMinU - epsU && cvU <= occl.bottomSpanMaxU + epsU;
+    if (inBottomX && cvV >= occl.bottomCutV - epsV && cvV <= occl.bottomShadowMaxV) {
+      return true;
+    }
+    if (
+      inBottomX &&
+      rawMaskVal >= 0.08 &&
+      rawMaskVal < MASK_HIT_THRESHOLD &&
+      Math.abs(cvV - occl.bottomCutV) <= epsV * 1.6
+    ) {
+      return true;
+    }
+  }
+
+  if (occl.hasLeftCover && occl.leftCutU !== null) {
+    const inLatY = cvV >= occl.lateralSpanMinV - epsV && cvV <= occl.lateralSpanMaxV + epsV;
+    if (inLatY && cvU >= occl.leftCutU - occl.lateralShadowWidthU && cvU <= occl.leftCutU + epsU) {
+      return true;
+    }
+    if (
+      inLatY &&
+      rawMaskVal >= 0.08 &&
+      rawMaskVal < MASK_HIT_THRESHOLD &&
+      Math.abs(cvU - occl.leftCutU) <= epsU * 1.6
+    ) {
+      return true;
+    }
+  }
+
+  if (occl.hasRightCover && occl.rightCutU !== null) {
+    const inLatY = cvV >= occl.lateralSpanMinV - epsV && cvV <= occl.lateralSpanMaxV + epsV;
+    if (inLatY && cvU >= occl.rightCutU - epsU && cvU <= occl.rightCutU + occl.lateralShadowWidthU) {
+      return true;
+    }
+    if (
+      inLatY &&
+      rawMaskVal >= 0.08 &&
+      rawMaskVal < MASK_HIT_THRESHOLD &&
+      Math.abs(cvU - occl.rightCutU) <= epsU * 1.6
+    ) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -95,7 +607,6 @@ export function blendTemporalMask(
   }
   const w = curr.width;
   const h = curr.height;
-  // Faster responsiveness when moving quickly, smoother anti-flicker when peeking steadily behind cover
   const alpha = Math.min(0.84, Math.max(0.50, 0.50 + speedNorm * 0.85));
   const invAlpha = 1 - alpha;
 
@@ -157,7 +668,6 @@ export function estimatePhoneUpScore(
     ? nose.y
     : shoulderY - (isPartiallyOccluded ? bboxH * 0.28 : bboxH * 0.11);
 
-  // Occlusion-invariant anatomical vertical scale (head-to-shoulder distance stays constant even behind a sofa!)
   const headToShoulderV = nose.maskGatedValid
     ? Math.max(0.032, shoulderY - nose.y)
     : isPartiallyOccluded
@@ -173,7 +683,6 @@ export function estimatePhoneUpScore(
         : rHip.y
     : shoulderY + headToShoulderV * 2.9;
 
-  // Smartphone-aiming wrists sit between forehead and mid-chest (clearly above waist/hips!)
   const minAimY = headY - headToShoulderV * 0.6;
   const maxAimY = Math.min(shoulderY + headToShoulderV * 1.75, hipY - headToShoulderV * 0.45);
 
@@ -193,10 +702,6 @@ export function estimatePhoneUpScore(
   return 0.15;
 }
 
-/**
- * Estimates whether the target is facing toward the camera (`facingScore` in [0..1])
- * and a visual torso yaw-angle proxy (`shoulderAngleRad`) from mask-gated COCO keypoints.
- */
 export function estimateFacingAndShoulderAngle(
   keypoints: Keypoints17 | null,
   bboxW: number,
@@ -228,7 +733,6 @@ export function estimateFacingAndShoulderAngle(
     const dx = rSh.x - lSh.x;
     const refSpan = Math.max(0.05, bboxW * 0.7);
     const ratio = Math.max(-1, Math.min(1, dx / refSpan));
-    // Smooth torso yaw proxy from projected shoulder foreshortening & order
     shoulderAngleRad = Math.asin(Math.max(-1, Math.min(1, 1 - Math.abs(ratio)))) * (dx >= 0 ? 1 : -1);
   }
 
@@ -280,9 +784,44 @@ export function estimateMetricDistanceM(
   };
 }
 
+/**
+ * Classifies HEAD / TORSO / LIMB from contour-derived anatomy when Pose keypoints are unavailable.
+ */
+export function classifyAnatomicalZoneFromMask(
+  u: number,
+  v: number,
+  target: PersonInstance,
+): HitZone {
+  const anatomy =
+    target.anatomyProfile ??
+    extractMaskAnatomyProfile(target.mask, target.bbox, target.isPartiallyOccluded);
+  target.anatomyProfile = anatomy;
+
+  // 1. Real head dome (centered on actual head pixels, NOT skewed by outstretched arms!)
+  if (v <= anatomy.neckV && Math.abs(u - anatomy.headCx) <= anatomy.headRadiusU) {
+    return 'HEAD';
+  }
+  // Smooth circular/elliptical upper-head tolerance right around headCy
+  const duHead = (u - anatomy.headCx) / Math.max(0.01, anatomy.headRadiusU);
+  const dvHead = (v - anatomy.headCy) / Math.max(0.01, anatomy.headRadiusV);
+  if (duHead * duHead + dvHead * dvHead <= 1.0) {
+    return 'HEAD';
+  }
+
+  // 2. Core torso (centered on torso median centroid, excluding outstretched arms & lower legs)
+  if (
+    v >= anatomy.neckV &&
+    v <= anatomy.torsoBottomV &&
+    Math.abs(u - anatomy.torsoCx) <= anatomy.torsoHalfW
+  ) {
+    return 'TORSO';
+  }
+
+  return 'LIMB';
+}
+
 export function classifyAnatomicalZone(u: number, v: number, target: PersonInstance): HitZone {
-  const { bbox, keypoints, isPartiallyOccluded } = target;
-  const cx = bbox.x + bbox.w * 0.5;
+  const { bbox, keypoints } = target;
 
   if (keypoints && keypoints.length >= 17) {
     const headKps = keypoints.slice(0, 5).filter((k) => k.maskGatedValid);
@@ -331,17 +870,8 @@ export function classifyAnatomicalZone(u: number, v: number, target: PersonInsta
     }
   }
 
-  const relY = (v - bbox.y) / Math.max(1e-4, bbox.h);
-  const relDx = Math.abs(u - cx) / Math.max(1e-4, bbox.w);
-  const headCutoff = isPartiallyOccluded ? 0.36 : 0.22;
-  if (relY <= headCutoff && relDx <= 0.34) {
-    return 'HEAD';
-  }
-  const torsoCutoff = isPartiallyOccluded ? 0.92 : 0.60;
-  if (relY <= torsoCutoff && relDx <= 0.36) {
-    return 'TORSO';
-  }
-  return 'LIMB';
+  // Mobile Seg-Only contour-accurate classification
+  return classifyAnatomicalZoneFromMask(u, v, target);
 }
 
 export interface EvaluateShotParams {
@@ -351,8 +881,29 @@ export interface EvaluateShotParams {
   aspect: number;
   imu: ImuSample;
   frameWidthPx: number;
+  /** Optional viewport/frame height in px (used for isotropic exposed-only micro-magnetism). */
+  frameHeightPx?: number;
   baseDamage?: number;
+  /** Exact integrated camera rotation `[dPitch, dYaw, dRoll]` (rad) between `captureTsMs` and `nowMs`. */
+  getGyroDelta?: (fromTsMs: number, toTsMs: number) => [number, number, number];
+  /** Optional direct integrated rotation override (rad). */
+  gyroDeltaRad?: [number, number, number];
+  /** Vertical FoV override in degrees (defaults to aspect-aware estimate). */
+  verticalFovDeg?: number;
+  /** Enable subtle <= 5 screen px exposed-only micro-magnetism (default true). */
+  enableMicroMagnetism?: boolean;
 }
+
+const MAGNETISM_DIRS: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+  [0.7071, 0.7071],
+  [-0.7071, 0.7071],
+  [0.7071, -0.7071],
+  [-0.7071, -0.7071],
+];
 
 export function evaluateShotOnReticle(params: EvaluateShotParams): HitEvaluation {
   const {
@@ -362,8 +913,17 @@ export function evaluateShotOnReticle(params: EvaluateShotParams): HitEvaluation
     aspect,
     imu,
     frameWidthPx,
+    frameHeightPx,
     baseDamage = BASE_WEAPON_DAMAGE,
+    getGyroDelta,
+    gyroDeltaRad,
+    verticalFovDeg,
+    enableMicroMagnetism = true,
   } = params;
+
+  const effFovDeg = verticalFovDeg ?? estimateVerticalFovDeg(aspect);
+  const safeFrameW = Math.max(320, frameWidthPx);
+  const safeFrameH = Math.max(320, frameHeightPx ?? Math.round(safeFrameW / Math.max(0.35, aspect)));
 
   const hits: Array<{
     target: TrackedTarget;
@@ -376,13 +936,31 @@ export function evaluateShotOnReticle(params: EvaluateShotParams): HitEvaluation
     null;
 
   for (const target of targets) {
-    const dtSec = Math.min(0.06, Math.max(0, (nowMs - target.lastCvTimestampMs) / 1000));
+    // Use exact capture timestamp (up to 220ms horizon for 6-12Hz mobile WASM!)
+    const refTsMs = target.captureTsMs ?? target.lastCvTimestampMs;
+    const dtSec = Math.min(0.22, Math.max(0, (nowMs - refTsMs) / 1000));
 
-    const H = computeGyroHomography(aspect, imu.wx, imu.wy, imu.wz, dtSec);
+    let H;
+    if (getGyroDelta) {
+      const [dP, dY, dR] = getGyroDelta(refTsMs, nowMs);
+      H = computeGyroHomographyFromAngles(aspect, dP, dY, dR, effFovDeg);
+    } else if (gyroDeltaRad) {
+      H = computeGyroHomographyFromAngles(
+        aspect,
+        gyroDeltaRad[0],
+        gyroDeltaRad[1],
+        gyroDeltaRad[2],
+        effFovDeg,
+      );
+    } else {
+      H = computeGyroHomography(aspect, imu.wx, imu.wy, imu.wz, dtSec, effFovDeg);
+    }
+
     const Hinv = invertMat3(H);
     const [rotU, rotV] = applyHomography(Hinv, reticleUV[0], reticleUV[1]);
 
-    const maxShiftNorm = Math.min(0.35 * target.bbox.w, 48 / Math.max(320, frameWidthPx));
+    // Kalman target velocity prediction (capped to min(0.40 * bbox.w, 56 px))
+    const maxShiftNorm = Math.min(0.40 * target.bbox.w, 56 / safeFrameW);
     let dx = target.velTrue[0] * dtSec;
     let dy = target.velTrue[1] * dtSec;
     const shiftMag = Math.hypot(dx, dy);
@@ -395,24 +973,91 @@ export function evaluateShotOnReticle(params: EvaluateShotParams): HitEvaluation
     const cvU = rotU - dx;
     const cvV = rotV - dy;
 
-    const coverExtendY = target.isPartiallyOccluded ? Math.min(0.28, target.bbox.h * 1.15) : 0;
-    const inBboxOrCoverBelow =
-      cvU >= target.bbox.x &&
-      cvU <= target.bbox.x + target.bbox.w &&
-      cvV >= target.bbox.y &&
-      cvV <= target.bbox.y + target.bbox.h + coverExtendY;
+    // Cache physical cover profile once per CV update
+    const occl =
+      target.occlusionProfile ??
+      analyzeMaskOcclusion(target.mask, target.bbox, target.keypoints, target.isPartiallyOccluded);
+    target.occlusionProfile = occl;
 
-    const stencilHits = sample5PointMaskStencil(target.mask, cvU, cvV);
+    const targetMaskWidthPx = target.bbox.w * target.mask.width;
+    const isSmallDistant = targetMaskWidthPx < 16;
 
-    if (stencilHits >= 3) {
+    const centerVal = sampleMaskUVBilinear(target.mask, cvU, cvV);
+    const stencilOffset = isSmallDistant
+      ? 0.55
+      : Math.max(1.0, Math.max(target.mask.width, target.mask.height) / 155);
+    const stencilHits = sample5PointMaskStencil(target.mask, cvU, cvV, stencilOffset, MASK_HIT_THRESHOLD);
+
+    // Adaptive Hit Gate:
+    //  - Close/large target (>= 16 mask px): strict >= 3/5 bilinear stencil (guarantees <= 1.5% sofa bleed!)
+    //  - Small/distant target (< 16 mask px): center-weighted compact gate (center >= 0.56 OR >= 2/5)
+    const directHit = isSmallDistant
+      ? centerVal >= 0.56 || stencilHits >= 2
+      : stencilHits >= 3;
+
+    if (directHit) {
       const hitZone = classifyAnatomicalZone(cvU, cvV, target);
-      hits.push({ target, hitZone, stencilHits, cvUV: [cvU, cvV] });
-    } else if (inBboxOrCoverBelow && !coverBlockedCandidate) {
-      coverBlockedCandidate = {
-        trackId: target.trackId,
-        stencilHits,
-        cvUV: [cvU, cvV],
-      };
+      const reportStencil = isSmallDistant ? Math.max(3, stencilHits) : stencilHits;
+      hits.push({ target, hitZone, stencilHits: reportStencil, cvUV: [cvU, cvV] });
+      continue;
+    }
+
+    // Check genuine physical cover occlusion BEFORE micro-magnetism (never magnetize across physical cover!)
+    const inPhysicalCover = isPointBlockedByPhysicalCover(cvU, cvV, centerVal, target.mask, occl);
+    if (inPhysicalCover) {
+      if (!coverBlockedCandidate) {
+        coverBlockedCandidate = {
+          trackId: target.trackId,
+          stencilHits,
+          cvUV: [cvU, cvV],
+        };
+      }
+      continue;
+    }
+
+    // Subtle Exposed-Only Micro-Magnetism (<= 5 screen px, ONLY to strongly exposed mask >= 0.55!)
+    if (enableMicroMagnetism) {
+      const padMagU = 6 / safeFrameW;
+      const padMagV = 6 / safeFrameH;
+      const nearBbox =
+        cvU >= target.bbox.x - padMagU &&
+        cvU <= target.bbox.x + target.bbox.w + padMagU &&
+        cvV >= target.bbox.y - padMagV &&
+        cvV <= target.bbox.y + target.bbox.h + padMagV;
+
+      if (nearBbox) {
+        let magU = cvU;
+        let magV = cvV;
+        let magVal = 0;
+        let magHits = 0;
+
+        for (const radiusPx of [2.5, 4.8]) {
+          const du = radiusPx / safeFrameW;
+          const dv = radiusPx / safeFrameH;
+          for (let d = 0; d < MAGNETISM_DIRS.length; d++) {
+            const cu = cvU + MAGNETISM_DIRS[d][0] * du;
+            const cv = cvV + MAGNETISM_DIRS[d][1] * dv;
+            const val = sampleMaskUVBilinear(target.mask, cu, cv);
+            if (val < 0.55) continue;
+            // Verify candidate point itself is not behind cover
+            if (isPointBlockedByPhysicalCover(cu, cv, val, target.mask, occl)) continue;
+            const sh = sample5PointMaskStencil(target.mask, cu, cv, stencilOffset, MASK_HIT_THRESHOLD);
+            const ok = isSmallDistant ? sh >= 2 || val >= 0.62 : sh >= 3;
+            if (ok && val > magVal) {
+              magVal = val;
+              magHits = isSmallDistant ? Math.max(3, sh) : sh;
+              magU = cu;
+              magV = cv;
+            }
+          }
+          if (magVal > 0) break; // Prefer closest ring
+        }
+
+        if (magVal > 0) {
+          const hitZone = classifyAnatomicalZone(magU, magV, target);
+          hits.push({ target, hitZone, stencilHits: magHits, cvUV: [magU, magV] });
+        }
+      }
     }
   }
 
@@ -460,6 +1105,15 @@ export function evaluateShotOnReticle(params: EvaluateShotParams): HitEvaluation
   };
 }
 
+export interface TrackerUpdateOptions {
+  /** Exact camera capture timestamp (ms) when this CV frame was grabbed */
+  captureTsMs?: number;
+  /** Exact integrated camera rotation [dPitch, dYaw, dRoll] (rad) between previous and current capture */
+  gyroDeltaRad?: [number, number, number];
+  /** Vertical FoV in degrees */
+  verticalFovDeg?: number;
+}
+
 /**
  * True Dual-Threshold ByteTrack + Ego-Motion Compensation + Temporal Mask EMA Stabilization.
  * Keeps rock-solid silhouette lock even when a friend ducks behind a sofa (confidence drops to 0.18-0.35).
@@ -483,10 +1137,23 @@ export class EgoCompensatedTracker {
     imu: ImuSample,
     aspect: number,
     nowMs: number,
+    options: TrackerUpdateOptions = {},
   ): TrackedTarget[] {
+    const captureTsMs = options.captureTsMs ?? nowMs;
     const dtSec =
-      this.lastUpdateMs > 0 ? Math.min(0.25, Math.max(0.01, (nowMs - this.lastUpdateMs) / 1000)) : 0.05;
-    const H = computeGyroHomography(aspect, imu.wx, imu.wy, imu.wz, dtSec);
+      this.lastUpdateMs > 0
+        ? Math.min(0.28, Math.max(0.01, (captureTsMs - this.lastUpdateMs) / 1000))
+        : 0.05;
+    const fovDeg = options.verticalFovDeg ?? estimateVerticalFovDeg(aspect);
+    const H = options.gyroDeltaRad
+      ? computeGyroHomographyFromAngles(
+          aspect,
+          options.gyroDeltaRad[0],
+          options.gyroDeltaRad[1],
+          options.gyroDeltaRad[2],
+          fovDeg,
+        )
+      : computeGyroHomography(aspect, imu.wx, imu.wy, imu.wz, dtSec, fovDeg);
 
     const highIdx: number[] = [];
     const lowIdx: number[] = [];
@@ -526,7 +1193,6 @@ export class EgoCompensatedTracker {
       const phoneUp = estimatePhoneUpScore(det.keypoints, det.bbox.h, det.isPartiallyOccluded);
       const { facingScore, shoulderAngleRad } = estimateFacingAndShoulderAngle(det.keypoints, det.bbox.w);
 
-      // Stabilize silhouette mask temporally via ego-compensated pixel shift
       const shiftDxPx = (newCx - prev.center[0]) * det.mask.width;
       const shiftDyPx = (newCy - prev.center[1]) * det.mask.height;
       const speedNorm = Math.hypot(velTrue[0], velTrue[1]);
@@ -539,12 +1205,21 @@ export class EgoCompensatedTracker {
         det.bbox,
       );
 
-      // Preserve smooth distance estimate
       const smoothDist = prev.estDistanceM * 0.65 + det.estDistanceM * 0.35;
+      const anatomyProfile = extractMaskAnatomyProfile(stabilizedMask, det.bbox, det.isPartiallyOccluded);
+      const occlusionProfile = analyzeMaskOcclusion(
+        stabilizedMask,
+        det.bbox,
+        det.keypoints,
+        det.isPartiallyOccluded,
+      );
 
       return {
         ...det,
         mask: stabilizedMask,
+        clothingLab6: det.clothingLab6 ?? prev.clothingLab6 ?? null,
+        anatomyProfile,
+        occlusionProfile,
         estDistanceM: smoothDist,
         trackId: prev.trackId,
         ageFrames: prev.ageFrames + 1,
@@ -555,7 +1230,8 @@ export class EgoCompensatedTracker {
         phoneUpScore: prev.phoneUpScore * 0.7 + phoneUp * 0.3,
         facingScore: (prev.facingScore ?? facingScore) * 0.65 + facingScore * 0.35,
         shoulderAngleRad,
-        lastCvTimestampMs: nowMs,
+        captureTsMs,
+        lastCvTimestampMs: captureTsMs,
       };
     };
 
@@ -580,7 +1256,7 @@ export class EgoCompensatedTracker {
       }
     }
 
-    // Pass 2 (ByteTrack Stage 2): Rescue remaining active tracks with LOW-confidence peeking detections!
+    // Pass 2 (ByteTrack Stage 2): Rescue remaining active tracks with LOW-confidence peeking detections
     for (const prev of unmatchedPrev) {
       const predBox = predictPrevBox(prev);
       let bestIdx = -1;
@@ -597,7 +1273,6 @@ export class EgoCompensatedTracker {
         matchedDet.add(bestIdx);
         updatedTracks.push(mergeMatchedTrack(prev, detections[bestIdx]));
       } else if (prev.missedFrames < 2) {
-        // Short 100ms persistence across rapid motion-blur frame drop
         updatedTracks.push({
           ...prev,
           missedFrames: prev.missedFrames + 1,
@@ -605,13 +1280,22 @@ export class EgoCompensatedTracker {
       }
     }
 
-    // Pass 3: Only HIGH-confidence unmatched detections spawn NEW tracks (prevents sofa false positives!)
+    // Pass 3: Only HIGH-confidence unmatched detections spawn NEW tracks
     for (const i of highIdx) {
       if (matchedDet.has(i)) continue;
       const det = detections[i];
       const { facingScore, shoulderAngleRad } = estimateFacingAndShoulderAngle(det.keypoints, det.bbox.w);
+      const anatomyProfile = extractMaskAnatomyProfile(det.mask, det.bbox, det.isPartiallyOccluded);
+      const occlusionProfile = analyzeMaskOcclusion(
+        det.mask,
+        det.bbox,
+        det.keypoints,
+        det.isPartiallyOccluded,
+      );
       updatedTracks.push({
         ...det,
+        anatomyProfile,
+        occlusionProfile,
         trackId: this.nextTrackId++,
         ageFrames: 1,
         missedFrames: 0,
@@ -621,12 +1305,13 @@ export class EgoCompensatedTracker {
         phoneUpScore: estimatePhoneUpScore(det.keypoints, det.bbox.h, det.isPartiallyOccluded),
         facingScore,
         shoulderAngleRad,
-        lastCvTimestampMs: nowMs,
+        captureTsMs,
+        lastCvTimestampMs: captureTsMs,
       });
     }
 
     this.tracks = updatedTracks;
-    this.lastUpdateMs = nowMs;
+    this.lastUpdateMs = captureTsMs;
     return this.tracks;
   }
 }

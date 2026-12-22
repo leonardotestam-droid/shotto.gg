@@ -5,11 +5,13 @@ import {
   PKT_TYPE_KINEMATIC_TELEMETRY,
   PKT_TYPE_REID_SIGNATURE,
   PKT_TYPE_SHOT_EVENT,
+  PKT_TYPE_STATE_SYNC,
   SIZE_CLOCK_SYNC,
   SIZE_HIT_CONFIRM,
   SIZE_KINEMATIC_TELEMETRY,
   SIZE_REID_SIGNATURE,
   SIZE_SHOT_EVENT,
+  SIZE_STATE_SYNC,
   WEBRTC_DATAGRAM_OVERHEAD_BYTES,
   decodeBinaryPacket,
   encodeClockSync,
@@ -17,11 +19,13 @@ import {
   encodeKinematicTelemetry,
   encodeReIdSignature,
   encodeShotEvent,
+  encodeStateSync,
   type ClockSyncPacket,
   type HitConfirmPacket,
   type KinematicTelemetryPacket,
   type ReIdSignaturePacket,
   type ShotEventPacket,
+  type StateSyncPacket,
 } from './binaryProtocol';
 import { ClockSynchronizer } from './clockSync';
 
@@ -61,10 +65,12 @@ export interface WebRtcTransportCallbacks {
   onPeerJoined?: (peer: RoomPeerInfo) => void;
   onPeerLeft?: (peerId: number, wasHost: boolean, newHostPeerId: number | null) => void;
   onPeerConnected?: (peerId: number) => void;
+  onPeerReconnecting?: (peerId: number) => void;
   onPeerDisconnected?: (peerId: number) => void;
   onTelemetry?: (pkt: KinematicTelemetryPacket) => void;
   onShotEvent?: (pkt: ShotEventPacket, channel: 'unreliable' | 'reliable') => void;
   onHitConfirm?: (pkt: HitConfirmPacket) => void;
+  onStateSync?: (pkt: StateSyncPacket) => void;
   onReIdSignature?: (pkt: ReIdSignaturePacket) => void;
   onStats?: (stats: NetworkStatsSnapshot) => void;
   onError?: (message: string) => void;
@@ -82,7 +88,10 @@ interface PeerConnectionEntry {
   bufferedFallbackIce: RTCIceCandidateInit[];
   fallbackFlushed: boolean;
   fallbackTimer: number | null;
+  iceRestartTimer: number | null;
   disconnectGraceTimer: number | null;
+  iceRestartAttempts: number;
+  lastIceRestartMs: number;
   remoteDescSet: boolean;
   pendingRemoteIce: RTCIceCandidateInit[];
 }
@@ -93,27 +102,29 @@ export const DEFAULT_ICE_CONFIG: IceConfig = {
 };
 
 /**
- * Dual-Path ICE + Dual Binary DataChannel WebRTC Transport.
+ * Dual-Path ICE + Auto ICE-Restart + Dual Binary DataChannel WebRTC Transport.
  *
- * - Signaling WebSocket connects to same-origin `/ws/signal` (`wss://` on HTTPS, `ws://` on HTTP).
- * - Dual-Path ICE attempts direct LAN `host` connection first and transparently flushes STUN/TURN
- *   candidates after `1.2 s` if LAN direct connectivity is blocked (AP Isolation / 4G-5G).
- * - Gameplay traffic uses ONLY Little-Endian binary `ArrayBuffer` packets over:
- *     1) `telemetry-unreliable` (`ordered: false, maxRetransmits: 0`) — 20 Hz IMU + ClockSync + fast-path shots
- *     2) `events-reliable` (`ordered: true`) — guaranteed shots (Dual-Send), hit confirms & Re-ID signatures
+ * Piazzetta Reliability Upgrades:
+ *  - Auto-loads `/api/ice-config` (STUN + optional TURN env vars on Render for pure 4G/5G duels!)
+ *  - Automatic WebRTC `iceRestart: true` when `iceConnectionState` stays `disconnected` > 2.5 s or `failed`,
+ *    preserving live match scores and HP across Wi-Fi/hotspot hiccups!
+ *  - 2 Hz `PKT_STATE_SYNC` authoritative reconciliation heartbeat + `triggerClockResyncBurst()` (4 pings in 200 ms).
  */
 export class WebRtcMeshTransport {
   private ws: WebSocket | null = null;
   private wsConnectPromise: Promise<void> | null = null;
   private wsPingTimer: number | null = null;
+  private wsReconnectTimer: number | null = null;
   private peers = new Map<number, PeerConnectionEntry>();
   private clockSync = new ClockSynchronizer();
   private iceConfig: IceConfig = { ...DEFAULT_ICE_CONFIG };
+  private iceConfigLoaded = false;
 
   private roomCode: string | null = null;
   private localPeerId = 0;
   private hostPeerId = 1;
   private localRole: 'host' | 'guest' = 'host';
+  private intentionalDisconnect = false;
 
   // Zero-GC reusable send buffers
   private telemetryBuf = new ArrayBuffer(SIZE_KINEMATIC_TELEMETRY);
@@ -121,6 +132,7 @@ export class WebRtcMeshTransport {
   private hitBuf = new ArrayBuffer(SIZE_HIT_CONFIRM);
   private reidBuf = new ArrayBuffer(SIZE_REID_SIGNATURE);
   private clockBuf = new ArrayBuffer(SIZE_CLOCK_SYNC);
+  private stateSyncBuf = new ArrayBuffer(SIZE_STATE_SYNC);
 
   // Rolling wire bandwidth counters
   private bytesUpWindow = 0;
@@ -132,6 +144,7 @@ export class WebRtcMeshTransport {
   private hostIceRttMs = 0;
   private statsTimer: number | null = null;
   private clockSyncTimer: number | null = null;
+  private lastResyncBurstMs = 0;
 
   constructor(private callbacks: WebRtcTransportCallbacks) {}
 
@@ -144,6 +157,36 @@ export class WebRtcMeshTransport {
 
   public getIceConfig(): IceConfig {
     return { ...this.iceConfig };
+  }
+
+  /** Loads server-provided STUN/TURN configuration from `/api/ice-config` (silent fallback to Google STUN). */
+  public async loadRemoteIceConfig(): Promise<IceConfig> {
+    if (this.iceConfigLoaded || typeof fetch !== 'function') return this.getIceConfig();
+    this.iceConfigLoaded = true;
+    try {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? window.setTimeout(() => controller.abort(), 1600) : 0;
+      const res = await fetch('/api/ice-config', {
+        cache: 'no-store',
+        signal: controller?.signal,
+      });
+      if (timer) window.clearTimeout(timer);
+      if (res.ok) {
+        const data = (await res.json()) as {
+          stunUrls?: string[];
+          turnServer?: { urls: string; username: string; credential: string } | null;
+        };
+        if (Array.isArray(data.stunUrls) && data.stunUrls.length > 0) {
+          this.iceConfig.stunUrls = data.stunUrls;
+        }
+        if (data.turnServer?.urls) {
+          this.iceConfig.turnServer = data.turnServer;
+        }
+      }
+    } catch {
+      // Keep default STUN configuration
+    }
+    return this.getIceConfig();
   }
 
   public getRoomCode(): string | null {
@@ -172,6 +215,22 @@ export class WebRtcMeshTransport {
     return this.isHost() ? localNow : this.clockSync.toHostTime(localNow);
   }
 
+  /**
+   * Fires an immediate 4-ping ClockSync burst over 200 ms (0, 60, 120, 180 ms)
+   * after mobile OS pause drift or Host resync request so Guest never stalls!
+   */
+  public triggerClockResyncBurst(): void {
+    if (this.isHost()) return;
+    const now = performance.now();
+    if (now - this.lastResyncBurstMs < 250) return;
+    this.lastResyncBurstMs = now;
+    this.clockSync.prepareFastResync();
+    this.sendClockSyncPingIfGuest(true);
+    window.setTimeout(() => this.sendClockSyncPingIfGuest(false), 60);
+    window.setTimeout(() => this.sendClockSyncPingIfGuest(true), 120);
+    window.setTimeout(() => this.sendClockSyncPingIfGuest(false), 180);
+  }
+
   public getConnectedPeerIds(): number[] {
     const ids: number[] = [];
     for (const [id, entry] of this.peers) {
@@ -185,16 +244,21 @@ export class WebRtcMeshTransport {
   }
 
   public async createRoom(callsign = 'HOST-1', maxPeers = 2): Promise<void> {
+    this.intentionalDisconnect = false;
+    await this.loadRemoteIceConfig();
     await this.ensureSignalingConnected();
     this.sendSignal({ type: 'create_room', callsign, maxPeers });
   }
 
   public async joinRoom(roomCode: string, callsign = 'PLAYER-2'): Promise<void> {
+    this.intentionalDisconnect = false;
+    await this.loadRemoteIceConfig();
     await this.ensureSignalingConnected();
     this.sendSignal({ type: 'join_room', roomCode: roomCode.trim().toUpperCase(), callsign });
   }
 
   public disconnect(): void {
+    this.intentionalDisconnect = true;
     if (this.statsTimer !== null) {
       window.clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -206,6 +270,10 @@ export class WebRtcMeshTransport {
     if (this.wsPingTimer !== null) {
       window.clearInterval(this.wsPingTimer);
       this.wsPingTimer = null;
+    }
+    if (this.wsReconnectTimer !== null) {
+      window.clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
     }
     this.wsConnectPromise = null;
 
@@ -240,10 +308,7 @@ export class WebRtcMeshTransport {
     }
   }
 
-  /**
-   * Dual-Send PKT_SHOT_EVENT (48 bytes): transmits simultaneously on Unreliable (minimum latency)
-   * AND Reliable (guaranteed delivery). Host deduplicates via `(shooterId, shotSeq)`.
-   */
+  /** Dual-Send PKT_SHOT_EVENT (48 bytes) on Unreliable + Reliable. */
   public sendShotEventDual(pkt: Omit<ShotEventPacket, 'type'>, targetPeerId?: number): void {
     const encoded = encodeShotEvent(pkt, this.shotBuf);
     const recipients = targetPeerId
@@ -268,12 +333,29 @@ export class WebRtcMeshTransport {
     }
   }
 
+  /** Broadcasts 24-byte PKT_STATE_SYNC over `events-reliable` (or unreliable fallback) at 2 Hz. */
+  public broadcastStateSync(pkt: Omit<StateSyncPacket, 'type'>, reliable = true): void {
+    if (this.peers.size === 0) return;
+    const encoded = encodeStateSync(pkt, this.stateSyncBuf);
+    for (const entry of this.peers.values()) {
+      const ch = reliable ? (entry.dcReliable ?? entry.dcUnreliable) : (entry.dcUnreliable ?? entry.dcReliable);
+      this.sendBinaryOnChannel(ch, encoded);
+    }
+  }
+
   /** Broadcasts 80-byte PKT_REID_SIGNATURE over `events-reliable`. */
   public broadcastReIdSignature(pkt: Omit<ReIdSignaturePacket, 'type'>): void {
     const encoded = encodeReIdSignature(pkt, this.reidBuf);
     for (const entry of this.peers.values()) {
       this.sendBinaryOnChannel(entry.dcReliable, encoded);
     }
+  }
+
+  /** Triggers an explicit ICE Restart for a connected/stalled peer (used by auto-recovery and tests). */
+  public async restartPeerIce(peerId: number): Promise<boolean> {
+    const entry = this.peers.get(peerId);
+    if (!entry) return false;
+    return this.attemptIceRestart(entry);
   }
 
   public getStatsSnapshot(): NetworkStatsSnapshot {
@@ -340,7 +422,16 @@ export class WebRtcMeshTransport {
 
       ws.onclose = () => {
         this.wsConnectPromise = null;
-        // Signaling can close after P2P mesh is up without dropping active WebRTC gameplay
+        // Silently schedule signaling socket reconnect if we are still in an active room
+        // so ICE Restart remains available if Wi-Fi/hotspot drops later!
+        if (!this.intentionalDisconnect && this.roomCode && this.wsReconnectTimer === null) {
+          this.wsReconnectTimer = window.setTimeout(() => {
+            this.wsReconnectTimer = null;
+            if (!this.intentionalDisconnect && this.roomCode) {
+              void this.ensureSignalingConnected().catch(() => {});
+            }
+          }, 3000);
+        }
       };
     });
 
@@ -360,7 +451,6 @@ export class WebRtcMeshTransport {
     }
 
     if (this.clockSyncTimer === null) {
-      // Rapid 300ms ClockSync bursts until Guest clock converges (<150ms), then calm 0.5 Hz maintenance
       let tickCount = 0;
       this.clockSyncTimer = window.setInterval(() => {
         tickCount++;
@@ -373,7 +463,6 @@ export class WebRtcMeshTransport {
     }
 
     if (this.wsPingTimer === null) {
-      // 10s WebSocket keep-alive ping prevents mobile routers & Safari from dropping idle lobby rooms
       this.wsPingTimer = window.setInterval(() => {
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.sendSignal({ type: 'ping', ts: Date.now() });
@@ -408,7 +497,8 @@ export class WebRtcMeshTransport {
   }
 
   private sendSignal(payload: Record<string, unknown>): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    const wsOpenState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1;
+    if (this.ws && this.ws.readyState === wsOpenState) {
       this.ws.send(JSON.stringify(payload));
     }
   }
@@ -500,6 +590,33 @@ export class WebRtcMeshTransport {
     };
   }
 
+  private async attemptIceRestart(entry: PeerConnectionEntry): Promise<boolean> {
+    const now = performance.now();
+    if (entry.iceRestartAttempts >= 4 || (entry.lastIceRestartMs > 0 && now - entry.lastIceRestartMs < 2000)) {
+      return false;
+    }
+    entry.iceRestartAttempts++;
+    entry.lastIceRestartMs = now;
+    entry.fallbackFlushed = true; // Allow STUN/TURN immediately on ICE restart
+    this.callbacks.onPeerReconnecting?.(entry.peerId);
+
+    try {
+      const wsOpenState = typeof WebSocket !== 'undefined' ? WebSocket.OPEN : 1;
+      if (!this.ws || this.ws.readyState !== wsOpenState) {
+        await this.ensureSignalingConnected();
+      }
+      if (typeof entry.pc.restartIce === 'function') {
+        entry.pc.restartIce();
+      }
+      const offer = await entry.pc.createOffer({ iceRestart: true });
+      await entry.pc.setLocalDescription(offer);
+      this.sendSignal({ type: 'signal_offer', toPeerId: entry.peerId, sdp: offer });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async setupPeerConnection(peer: RoomPeerInfo): Promise<PeerConnectionEntry> {
     const existing = this.peers.get(peer.peerId);
     if (existing) return existing;
@@ -517,13 +634,15 @@ export class WebRtcMeshTransport {
       bufferedFallbackIce: [],
       fallbackFlushed: false,
       fallbackTimer: null,
+      iceRestartTimer: null,
       disconnectGraceTimer: null,
+      iceRestartAttempts: 0,
+      lastIceRestartMs: 0,
       remoteDescSet: false,
       pendingRemoteIce: [],
     };
     this.peers.set(peer.peerId, entry);
 
-    // Dual-Path ICE: forward LAN `host` candidates immediately; flush STUN/TURN fallback quickly if needed
     entry.fallbackTimer = window.setTimeout(() => {
       if (!entry.connected && !entry.fallbackFlushed) {
         this.flushFallbackIceCandidates(entry);
@@ -548,8 +667,15 @@ export class WebRtcMeshTransport {
       }
     };
 
+    const isOfferer = this.localPeerId < peer.peerId;
+
     const handleStateTransition = (state: string) => {
       if (state === 'connected' || state === 'completed') {
+        entry.iceRestartAttempts = 0;
+        if (entry.iceRestartTimer !== null) {
+          window.clearTimeout(entry.iceRestartTimer);
+          entry.iceRestartTimer = null;
+        }
         if (entry.disconnectGraceTimer !== null) {
           window.clearTimeout(entry.disconnectGraceTimer);
           entry.disconnectGraceTimer = null;
@@ -559,7 +685,25 @@ export class WebRtcMeshTransport {
         if (!entry.fallbackFlushed) {
           this.flushFallbackIceCandidates(entry);
         }
-        // Grace period for transient Wi-Fi roaming hiccups on smartphones
+        // Auto ICE Restart if `disconnected` persists > 2.5s (keeps match score & HP alive!)
+        if (entry.iceRestartTimer === null) {
+          entry.iceRestartTimer = window.setTimeout(() => {
+            entry.iceRestartTimer = null;
+            if (pc.iceConnectionState === 'disconnected' || pc.connectionState === 'disconnected') {
+              if (isOfferer) {
+                void this.attemptIceRestart(entry);
+              } else {
+                this.callbacks.onPeerReconnecting?.(peer.peerId);
+                // If offerer hasn't recovered after extra 1.5s, guest can also initiate ICE restart
+                window.setTimeout(() => {
+                  if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+                    void this.attemptIceRestart(entry);
+                  }
+                }, 1500);
+              }
+            }
+          }, 2500);
+        }
         if (entry.connected && entry.disconnectGraceTimer === null) {
           entry.disconnectGraceTimer = window.setTimeout(() => {
             entry.disconnectGraceTimer = null;
@@ -570,11 +714,33 @@ export class WebRtcMeshTransport {
               entry.connected = false;
               this.callbacks.onPeerDisconnected?.(peer.peerId);
             }
-          }, 3500);
+          }, 8000);
         }
-      } else if (state === 'failed' || state === 'closed') {
-        if (state === 'failed' && !entry.fallbackFlushed) {
+      } else if (state === 'failed') {
+        if (!entry.fallbackFlushed) {
           this.flushFallbackIceCandidates(entry);
+        }
+        if (entry.iceRestartTimer !== null) {
+          window.clearTimeout(entry.iceRestartTimer);
+          entry.iceRestartTimer = null;
+        }
+        // Immediate automatic ICE Restart on `failed`!
+        if (entry.iceRestartAttempts < 3) {
+          void this.attemptIceRestart(entry);
+        } else {
+          if (entry.disconnectGraceTimer !== null) {
+            window.clearTimeout(entry.disconnectGraceTimer);
+            entry.disconnectGraceTimer = null;
+          }
+          if (entry.connected) {
+            entry.connected = false;
+            this.callbacks.onPeerDisconnected?.(peer.peerId);
+          }
+        }
+      } else if (state === 'closed') {
+        if (entry.iceRestartTimer !== null) {
+          window.clearTimeout(entry.iceRestartTimer);
+          entry.iceRestartTimer = null;
         }
         if (entry.disconnectGraceTimer !== null) {
           window.clearTimeout(entry.disconnectGraceTimer);
@@ -590,8 +756,6 @@ export class WebRtcMeshTransport {
     pc.onconnectionstatechange = () => handleStateTransition(pc.connectionState);
     pc.oniceconnectionstatechange = () => handleStateTransition(pc.iceConnectionState);
 
-    // Deterministic offerer: lower peerId creates channels & offer (eliminates offer glare)
-    const isOfferer = this.localPeerId < peer.peerId;
     if (isOfferer) {
       const dcUnreliable = pc.createDataChannel('telemetry-unreliable', {
         ordered: false,
@@ -641,8 +805,6 @@ export class WebRtcMeshTransport {
     }
 
     ch.onopen = () => {
-      // Start initial ClockSync immediately on whichever channel opens first so Guest clock
-      // converges before the first shot even over lossy mobile hotspots!
       if (!this.isHost() && entry.peerId === this.hostPeerId) {
         this.sendClockSyncPingIfGuest(kind === 'reliable');
       }
@@ -666,11 +828,8 @@ export class WebRtcMeshTransport {
         window.clearTimeout(entry.fallbackTimer);
         entry.fallbackTimer = null;
       }
-      // Burst quick ClockSync pings (reliable first, then unreliable) so Guest converges immediately
       if (!this.isHost() && entry.peerId === this.hostPeerId) {
-        this.sendClockSyncPingIfGuest(true);
-        window.setTimeout(() => this.sendClockSyncPingIfGuest(false), 120);
-        window.setTimeout(() => this.sendClockSyncPingIfGuest(!this.clockSync.isSynced()), 260);
+        this.triggerClockResyncBurst();
       }
       void this.pollIceStats();
       this.callbacks.onPeerConnected?.(entry.peerId);
@@ -754,6 +913,9 @@ export class WebRtcMeshTransport {
       case PKT_TYPE_HIT_CONFIRM:
         this.callbacks.onHitConfirm?.(pkt);
         break;
+      case PKT_TYPE_STATE_SYNC:
+        this.callbacks.onStateSync?.(pkt);
+        break;
       case PKT_TYPE_REID_SIGNATURE:
         this.callbacks.onReIdSignature?.(pkt);
         break;
@@ -769,7 +931,6 @@ export class WebRtcMeshTransport {
     channel: 'unreliable' | 'reliable',
   ): void {
     if (pkt.t2HostRecvMs === 0 && this.isHost()) {
-      // Host immediately echoes back t1 + its own performance.now() on matching channel
       const pong = encodeClockSync(
         {
           senderId: this.localPeerId,
@@ -789,7 +950,6 @@ export class WebRtcMeshTransport {
   private sendBinaryOnChannel(ch: RTCDataChannel | null, data: ArrayBuffer): void {
     if (!ch || ch.readyState !== 'open') return;
     try {
-      // Pass a fresh view slice only if needed; send() synchronously copies ArrayBuffer into SCTP queue
       ch.send(data);
       this.bytesUpWindow += data.byteLength + WEBRTC_DATAGRAM_OVERHEAD_BYTES;
       this.packetsSent++;
@@ -849,6 +1009,10 @@ export class WebRtcMeshTransport {
     if (entry.fallbackTimer !== null) {
       window.clearTimeout(entry.fallbackTimer);
       entry.fallbackTimer = null;
+    }
+    if (entry.iceRestartTimer !== null) {
+      window.clearTimeout(entry.iceRestartTimer);
+      entry.iceRestartTimer = null;
     }
     if (entry.disconnectGraceTimer !== null) {
       window.clearTimeout(entry.disconnectGraceTimer);

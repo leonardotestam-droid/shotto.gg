@@ -27,6 +27,7 @@ const ALPHA_YAW = 0.20;
 export interface VisualKinSample {
   tsMs: number;
   vertAccel: number;
+  horizAccel: number;
   horizEnergy: number;
   yawRate: number;
 }
@@ -47,7 +48,7 @@ export interface PeerKinSample {
 }
 
 interface ReIdView {
-  emb64: Float32Array;
+  emb64: Float32Array | null;
   lab6: Uint8Array;
 }
 
@@ -57,6 +58,7 @@ interface PeerState {
   samples: PeerKinSample[];
   latest: PeerKinSample | null;
   lastSeenMs: number;
+  wasAlive: boolean;
   /** Learned indoor magnetic compass offset b_{A,p} in radians via circular EMA */
   compassBiasRad: number;
   compassBiasSamples: number;
@@ -69,6 +71,10 @@ interface TrackMemory {
   trackId: number;
   samples: VisualKinSample[];
   lastShoulderAngleRad: number | null;
+  lastVelTrue: [number, number];
+  smoothVertAccel: number;
+  smoothHorizAccel: number;
+  smoothHorizEnergy: number;
   lastSampleTsMs: number;
   logOdds: Map<number | 'NULL', number>;
   lastSeenMs: number;
@@ -226,15 +232,18 @@ export function computeLagTolerantChannelNCC(
 }
 
 /**
- * Z-MIF: Zero-Calibration Multi-Modal Bayesian Identity Fusion Engine.
+ * Z-MIF 2.0: Zero-Calibration Multi-Modal Bayesian Identity Fusion Engine + Zero-Download CIE-Lab Re-ID.
  *
- * Identifies which visual silhouette belongs to which networked player with ZERO calibration:
- *  1) 2.5s (50-sample @ 20 Hz) lag-tolerant 3-channel Visual<->IMU NCC (vert, horiz, yaw)
- *  2) Mutual Line-of-Sight geometry + online circular EMA indoor compass bias learning
- *  3) Action micro-event synchronization (PKT_SHOT_EVENT within +-80 ms + phoneUp posture)
- *  4) Online Visual Re-ID hook (64B compressed embedding + 6B CIE-Lab descriptor)
- *  5) Explicit Null Class Ø bystander filter + global 1-to-1 Hungarian assignment
- *  6) 3-Tier Cold-Start Policy & Retroactive Track-Lock Buffer (<= 1.5 s)
+ * Bulletproof Piazzetta Upgrades:
+ *  1) Mathematical 1v1 Zero-Ghost Guarantee: sole 1v1 opponent on mobile seg-only (`keypoints=null`)
+ *     can NEVER be degraded to `BYSTANDER` by noisy WASM/IMU negative kinematic evidence.
+ *  2) Respawn Evidence Freeze & Instant Frame-1 Recovery: freezes negative drift while remote peer is dead
+ *     (`!isAlive`) and clears any negative log-odds immediately upon respawn!
+ *  3) Competitive-Only Negative Kinematics: negative `kinEvidence` applies ONLY when multiple tracks/peers
+ *     compete OR Pose explicitly confirms lowered bystander arms (`phoneUpScore < 0.25`).
+ *  4) Physically Consistent Horizontal Acceleration + EMA-Filtered Visual Derivatives.
+ *  5) Real-Time Lighting-Robust CIE-Lab Clothing Re-ID (chroma-weighted a* and b*, 0 MB download!) separates
+ *     a known friend from passing pedestrians even without Pose keypoints!
  */
 export class ZmifIdentityEngine {
   private peers = new Map<number, PeerState>();
@@ -262,6 +271,7 @@ export class ZmifIdentityEngine {
       samples: [],
       latest: null,
       lastSeenMs: 0,
+      wasAlive: true,
       compassBiasRad: 0,
       compassBiasSamples: 0,
       recentShots: [],
@@ -276,6 +286,26 @@ export class ZmifIdentityEngine {
     }
   }
 
+  /**
+   * Called immediately upon authoritative respawn sync so the respawned peer is 100% lockable on Frame 1
+   * with zero lingering negative kinematic drift from the 4s elimination window.
+   */
+  public notifyPeerRespawned(peerId: number): void {
+    const peer = this.peers.get(peerId);
+    if (peer) {
+      peer.wasAlive = true;
+      if (peer.latest) {
+        peer.latest.isAlive = true;
+      }
+    }
+    for (const mem of this.trackMem.values()) {
+      const cur = mem.logOdds.get(peerId);
+      if (typeof cur === 'number' && cur < 0) {
+        mem.logOdds.set(peerId, 0);
+      }
+    }
+  }
+
   public getActivePeerIds(): number[] {
     return Array.from(this.peers.keys());
   }
@@ -283,6 +313,10 @@ export class ZmifIdentityEngine {
   public getPeerCompassBiasDeg(peerId: number): number {
     const p = this.peers.get(peerId);
     return p ? (p.compassBiasRad * 180) / Math.PI : 0;
+  }
+
+  public getPeerGallerySize(peerId: number): number {
+    return this.peers.get(peerId)?.reidGallery.length ?? 0;
   }
 
   public getLatestAssignments(): Map<number, ZmifAssignment> {
@@ -305,6 +339,19 @@ export class ZmifIdentityEngine {
       peer = this.peers.get(pkt.peerId)!;
     }
 
+    const isAlive = (pkt.postureFlags & POSTURE_FLAG_ALIVE) !== 0;
+
+    // Detect false -> true respawn transition and clear any lingering negative log-odds!
+    if (!peer.wasAlive && isAlive) {
+      for (const mem of this.trackMem.values()) {
+        const cur = mem.logOdds.get(pkt.peerId);
+        if (typeof cur === 'number' && cur < 0) {
+          mem.logOdds.set(pkt.peerId, 0);
+        }
+      }
+    }
+    peer.wasAlive = isAlive;
+
     const sample: PeerKinSample = {
       tsMs: localNowMs,
       accelV: pkt.accelV,
@@ -313,7 +360,7 @@ export class ZmifIdentityEngine {
       headingRad: (pkt.headingDeg * Math.PI) / 180,
       pitchRad: (pkt.pitchDeg * Math.PI) / 180,
       seeingTarget: (pkt.postureFlags & POSTURE_FLAG_SEEING_TARGET) !== 0,
-      isAlive: (pkt.postureFlags & POSTURE_FLAG_ALIVE) !== 0,
+      isAlive,
       phoneUp: (pkt.postureFlags & POSTURE_FLAG_PHONE_UP) !== 0,
       hasCompass:
         (pkt.postureFlags & POSTURE_FLAG_HAS_COMPASS) !== 0 || Math.abs(pkt.headingDeg) > 0.01,
@@ -346,6 +393,41 @@ export class ZmifIdentityEngine {
     }
   }
 
+  /**
+   * Enrolls a locally observed CIE-Lab clothing descriptor into a peer's appearance gallery
+   * (enables instant 1v1 friend-vs-bystander separation with 0 MB download!).
+   */
+  public enrollPeerAppearance(
+    peerId: number,
+    lab6: Uint8Array,
+    emb64: Float32Array | null = null,
+  ): void {
+    if (lab6.length < 6) return;
+    let peer = this.peers.get(peerId);
+    if (!peer) {
+      this.registerPeer(peerId);
+      peer = this.peers.get(peerId)!;
+    }
+    const copyLab = new Uint8Array(6);
+    copyLab.set(lab6.subarray(0, 6));
+
+    let normEmb: Float32Array | null = null;
+    if (emb64 && emb64.length === 64) {
+      let normSq = 0;
+      for (let i = 0; i < 64; i++) normSq += emb64[i] * emb64[i];
+      if (normSq > 1e-6) {
+        normEmb = new Float32Array(64);
+        const inv = 1 / Math.sqrt(normSq);
+        for (let i = 0; i < 64; i++) normEmb[i] = emb64[i] * inv;
+      }
+    }
+
+    peer.reidGallery.push({ emb64: normEmb, lab6: copyLab });
+    if (peer.reidGallery.length > 5) {
+      peer.reidGallery.shift();
+    }
+  }
+
   /** Ingests compressed 64B OSNet / 6B Lab signature shared by peers (Channel 4). */
   public ingestReIdSignature(pkt: ReIdSignaturePacket): void {
     let peer = this.peers.get(pkt.subjectId);
@@ -361,38 +443,51 @@ export class ZmifIdentityEngine {
       emb[i] = v;
       normSq += v * v;
     }
+    let validEmb: Float32Array | null = null;
     if (normSq > 1e-6) {
       const inv = 1 / Math.sqrt(normSq);
       for (let i = 0; i < 64; i++) emb[i] *= inv;
+      validEmb = emb;
     }
 
     const lab6 = new Uint8Array(6);
     lab6.set(pkt.labUpperLower.subarray(0, 6));
-    peer.reidGallery.push({ emb64: emb, lab6 });
+    peer.reidGallery.push({ emb64: validEmb, lab6 });
     if (peer.reidGallery.length > 5) {
       peer.reidGallery.shift();
     }
   }
 
-  /** Optionally attaches an online appearance descriptor to a local visual track. */
+  /** Attaches an online CIE-Lab / embedding appearance descriptor to a local visual track. */
   public setTrackAppearance(
     trackId: number,
     lab6: Uint8Array | null,
     emb64: Float32Array | null = null,
   ): void {
-    const mem = this.trackMem.get(trackId);
-    if (!mem) return;
+    let mem = this.trackMem.get(trackId);
+    if (!mem) {
+      mem = {
+        trackId,
+        samples: [],
+        lastShoulderAngleRad: null,
+        lastVelTrue: [0, 0],
+        smoothVertAccel: 0,
+        smoothHorizAccel: 0,
+        smoothHorizEnergy: 0,
+        lastSampleTsMs: 0,
+        logOdds: new Map<number | 'NULL', number>(),
+        lastSeenMs: performance.now(),
+        lab6: null,
+        emb64: null,
+      };
+      this.trackMem.set(trackId, mem);
+    }
     mem.lab6 = lab6;
     mem.emb64 = emb64;
   }
 
   /**
-   * Executes one 20 Hz Z-MIF Bayesian update cycle:
-   *  - Updates 2.5s visual kinematic ring buffers
-   *  - Computes S_kin, S_los, S_act, S_reid + Null bystander log-odds
-   *  - Solves global 1-to-1 Hungarian assignment with K dummy Null columns
-   *  - Learns indoor compass bias online when lock posterior > 0.80
-   *  - Resolves any pending Cold-Start Retroactive Track-Lock shots (<= 1.5s)
+   * Executes one Z-MIF 2.0 Bayesian update cycle.
    */
   public update(
     tracks: TrackedTarget[],
@@ -404,7 +499,6 @@ export class ZmifIdentityEngine {
     resolvedRetroactive: ResolvedRetroactiveShot[];
   } {
     const peerList = Array.from(this.peers.values());
-    const activeTrackIds = new Set<number>();
 
     // Prune stale tracks > 3s old
     for (const [id, mem] of this.trackMem) {
@@ -418,41 +512,58 @@ export class ZmifIdentityEngine {
       peer.recentShots = peer.recentShots.filter((s) => nowMs - s.localTsMs <= 300);
     }
 
-    // Horizontal normalized focal length from 62 deg vertical FoV
     const fyNorm = 0.5 / Math.tan(((62 * Math.PI) / 180) * 0.5);
     const fxNorm = fyNorm / Math.max(0.5, aspect);
     const selfHeadingRad = (selfImu.headingDeg * Math.PI) / 180;
     const selfHasCompass = selfImu.hasCompass ?? selfImu.source === 'sensor';
 
-    // Track per-pair diagnostics for HUD/testing
+    const isCompetitive = tracks.length > 1 || peerList.length > 1;
     const pairScores = new Map<string, { kin: number; los: number; reid: number }>();
 
     // 1. Update visual ring buffers & Bayesian log-odds per track
     for (const track of tracks) {
-      activeTrackIds.add(track.trackId);
       let mem = this.trackMem.get(track.trackId);
       if (!mem) {
         mem = {
           trackId: track.trackId,
           samples: [],
           lastShoulderAngleRad: track.shoulderAngleRad ?? null,
+          lastVelTrue: [track.velTrue[0], track.velTrue[1]],
+          smoothVertAccel: 0,
+          smoothHorizAccel: 0,
+          smoothHorizEnergy: 0,
           lastSampleTsMs: nowMs,
           logOdds: new Map<number | 'NULL', number>(),
           lastSeenMs: nowMs,
-          lab6: null,
+          lab6: track.clothingLab6 ?? null,
           emb64: null,
         };
         this.trackMem.set(track.trackId, mem);
+      } else if (track.clothingLab6 && track.clothingLab6.length >= 6) {
+        // Keep real-time mask-cropped CIE-Lab clothing signature fresh
+        mem.lab6 = track.clothingLab6;
       }
 
-      const dtSec = Math.max(0.02, Math.min(0.25, (nowMs - mem.lastSampleTsMs) / 1000));
-      // Normalize by estimated FULL-body height so peeking behind a sofa doesn't amplify micro-jitter 5x!
+      const dtSec =
+        mem.lastSampleTsMs > 0
+          ? Math.max(0.02, Math.min(0.25, (nowMs - mem.lastSampleTsMs) / 1000))
+          : 0.05;
       const normH = track.isPartiallyOccluded
         ? Math.max(0.42, track.bbox.h * 2.1)
         : Math.max(0.20, track.bbox.h);
-      // Invert Y so upward motion (stand up / peek / jump) is positive, matching IMU +accelV!
-      const vertAccelVis = -track.vertAccel / normH;
-      const horizEnergyVis = Math.hypot(track.velTrue[0], track.velTrue[1]) / normH;
+
+      // Visual derivatives with light EMA smoothing to reject mobile WASM bbox quantization noise
+      const rawVertAccelVis = -track.vertAccel / normH;
+      const rawHorizEnergyVis = Math.hypot(track.velTrue[0], track.velTrue[1]) / normH;
+      const rawHorizAccelVis =
+        Math.hypot(track.velTrue[0] - mem.lastVelTrue[0], track.velTrue[1] - mem.lastVelTrue[1]) /
+        (dtSec * normH);
+
+      const ema = 0.65;
+      mem.smoothVertAccel = mem.samples.length === 0 ? rawVertAccelVis : mem.smoothVertAccel * (1 - ema) + rawVertAccelVis * ema;
+      mem.smoothHorizEnergy = mem.samples.length === 0 ? rawHorizEnergyVis : mem.smoothHorizEnergy * (1 - ema) + rawHorizEnergyVis * ema;
+      mem.smoothHorizAccel = mem.samples.length === 0 ? rawHorizAccelVis : mem.smoothHorizAccel * (1 - ema) + rawHorizAccelVis * ema;
+      mem.lastVelTrue = [track.velTrue[0], track.velTrue[1]];
 
       let yawRateVis = 0;
       if (
@@ -467,47 +578,57 @@ export class ZmifIdentityEngine {
 
       mem.samples.push({
         tsMs: nowMs,
-        vertAccel: vertAccelVis,
-        horizEnergy: horizEnergyVis,
+        vertAccel: mem.smoothVertAccel,
+        horizAccel: mem.smoothHorizAccel,
+        horizEnergy: mem.smoothHorizEnergy,
         yawRate: yawRateVis,
       });
       if (mem.samples.length > ZMIF_BUFFER_CAPACITY) {
         mem.samples.shift();
       }
 
-      // Compute track motion variance for bystander inconsistency test
       const visVertArr = mem.samples.map((s) => s.vertAccel);
-      const visHorizArr = mem.samples.map((s) => s.horizEnergy);
+      const visHorizAccelArr = mem.samples.map((s) => s.horizAccel);
+      const visHorizEnergyArr = mem.samples.map((s) => s.horizEnergy);
       const visYawArr = mem.samples.map((s) => s.yawRate);
       const visVertStd = computeMeanStd(visVertArr).std;
-      const visHorizStd = computeMeanStd(visHorizArr).std;
+      const visHorizStd = computeMeanStd(visHorizEnergyArr).std;
       const isTrackMoving = mem.samples.length >= 10 && (visVertStd > 0.45 || visHorizStd > 0.12);
 
-      // Visual bearing relative to shooter camera axis
       const bearingRad = Math.atan2(track.center[0] - 0.5, fxNorm);
       const absBearingToTrackRad = selfHeadingRad + bearingRad;
       const facingScore = track.facingScore ?? 0.5;
+      const hasPoseLoweredArms = track.phoneUpScore < 0.25;
 
       let maxKinAcrossPeers = -1.0;
+      let maxReidAcrossPeers = -1.0;
+      let anyPeerHasGallery = false;
       let anyPeerHasLiveMotion = false;
 
       for (const peer of peerList) {
-        // Channel 1: 3-channel lag-tolerant Visual<->IMU NCC
+        const peerIsDead = peer.latest !== null && !peer.latest.isAlive;
+
+        // Channel 1: 3-channel lag-tolerant Visual<->IMU NCC (derivative-matched horizontal accel + step energy)
         const { score: sKin, active: kinActive, peerMoving } = this.computeKinematicScore(
           visVertArr,
-          visHorizArr,
+          visHorizAccelArr,
+          visHorizEnergyArr,
           visYawArr,
           peer.samples,
         );
         if (peerMoving) anyPeerHasLiveMotion = true;
         if (sKin > maxKinAcrossPeers) maxKinAcrossPeers = sKin;
-        // Center active NCC around the finite-window max-lag noise floor (0.35) so true matches
-        // gain strong positive log-odds while uncorrelated moving peers receive negative evidence.
-        // Only apply negative kinematic evidence when the peer actually has live IMU variance!
-        const kinEvidence =
-          kinActive && peerMoving ? clamp((sKin - 0.35) / 0.65, -1, 1) : 0;
 
-        // Channel 2: Mutual Line-of-Sight geometry (only when BOTH devices have live compass heading!)
+        // Competitive-only negative kinematic evidence: NEVER penalize the sole 1v1 opponent for
+        // low WASM/IMU correlation when Pose is disabled or phone is raised!
+        const rawKinEvidence =
+          kinActive && peerMoving ? clamp((sKin - 0.35) / 0.65, -1, 1) : 0;
+        const kinEvidence =
+          rawKinEvidence < 0 && !isCompetitive && !hasPoseLoweredArms
+            ? 0
+            : rawKinEvidence;
+
+        // Channel 2: Mutual Line-of-Sight geometry
         const sLos =
           selfHasCompass && peer.latest?.hasCompass
             ? this.computeMutualLosScore(track, facingScore, absBearingToTrackRad, peer)
@@ -516,17 +637,45 @@ export class ZmifIdentityEngine {
         // Channel 3: Action micro-event sync (+1.8 log-odds impulsive boost)
         const actionBoost = this.consumeActionSyncBoost(track, peer, nowMs);
 
-        // Channel 4: Online Visual Re-ID score
+        // Channel 4: Online Visual / CIE-Lab Clothing Re-ID score
         const sReid = this.computeOnlineReIdScore(mem, peer);
-
         const hasGallery = peer.reidGallery.length > 0 && (mem.emb64 !== null || mem.lab6 !== null);
+        if (hasGallery) {
+          anyPeerHasGallery = true;
+          if (sReid > maxReidAcrossPeers) maxReidAcrossPeers = sReid;
+        }
+
         const wKin = hasGallery ? 0.35 : 0.55;
         const wLos = hasGallery ? 0.15 : 0.25;
-        const wReid = hasGallery ? 0.30 : 0.0;
+        const wReid = hasGallery ? 0.45 : 0.0;
 
-        const deltaContinuous = 2.2 * (wKin * kinEvidence + wLos * sLos + wReid * sReid);
+        let deltaContinuous = 2.2 * (wKin * kinEvidence + wLos * sLos + wReid * sReid);
         const prevL = mem.logOdds.get(peer.peerId) ?? 0.0;
-        const nextL = clamp(ZMIF_GAMMA * prevL + deltaContinuous + actionBoost, -ZMIF_L_MAX, ZMIF_L_MAX);
+
+        let nextL: number;
+        if (peerIsDead) {
+          // Freeze negative evidence during 4s respawn window & gently clear any prior negative drift
+          deltaContinuous = Math.max(0, deltaContinuous);
+          const decayedPrev = prevL < 0 ? prevL * 0.85 : prevL * 0.985;
+          nextL = clamp(decayedPrev + deltaContinuous + actionBoost, -ZMIF_L_MAX, ZMIF_L_MAX);
+        } else {
+          nextL = clamp(ZMIF_GAMMA * prevL + deltaContinuous + actionBoost, -ZMIF_L_MAX, ZMIF_L_MAX);
+        }
+
+        // 1v1 Mobile Seg-Only Zero-Ghost Invariant:
+        // When there is 1 peer, 1 track in scene, pose unavailable (keypoints=null, neutral phoneUp >= 0.45),
+        // and no strong Re-ID clothing mismatch, never let kinematic noise drive peerLog negative below Neutral!
+        const isSole1v1SegOnly =
+          peerList.length === 1 &&
+          tracks.length === 1 &&
+          track.keypoints === null &&
+          !hasPoseLoweredArms &&
+          track.phoneUpScore >= 0.45 &&
+          (!hasGallery || sReid > -0.28);
+        if (isSole1v1SegOnly && nextL < 0) {
+          nextL = 0;
+        }
+
         mem.logOdds.set(peer.peerId, nextL);
 
         pairScores.set(`${track.trackId}:${peer.peerId}`, {
@@ -538,18 +687,23 @@ export class ZmifIdentityEngine {
 
       // Null Class Ø (Bystander Classifier)
       let deltaNull = 0.0;
-      if (track.phoneUpScore < 0.25) {
+      if (hasPoseLoweredArms) {
         deltaNull += 0.35;
       } else if (track.phoneUpScore > 0.70) {
         deltaNull -= 0.45;
       } else if (track.isPartiallyOccluded && track.phoneUpScore >= 0.40 && facingScore >= 0.70) {
-        // Player peeking head/shoulders directly at shooter over cover (wrists hidden behind sofa):
-        // gently suppresses Null bystander class without biasing between competing peers in multi-player.
         deltaNull -= 0.18;
       }
-      // Uncorrelated motion implies bystander when pose clearly shows lowered arms (phoneUpScore < 0.45),
-      // OR when multiple peers exist and peer IMU is active (never falsely mark the sole 1v1 opponent as
-      // bystander when pose keypoints are unavailable so `phoneUpScore === 0.5`).
+
+      // Clothing Re-ID Bystander Discrimination (works even on mobile with Pose disabled!):
+      // If we already know the opponent's shirt+pants colors and a passerby wears sharply different colors:
+      if (anyPeerHasGallery && maxReidAcrossPeers < -0.22 && (isCompetitive || maxReidAcrossPeers < -0.30)) {
+        deltaNull += 0.42;
+      } else if (anyPeerHasGallery && maxReidAcrossPeers > 0.18) {
+        deltaNull -= 0.25;
+      }
+
+      // Uncorrelated motion bystander boost (only when Pose confirms lowered arms OR multiple peers compete)
       if (
         isTrackMoving &&
         peerList.length > 0 &&
@@ -558,8 +712,23 @@ export class ZmifIdentityEngine {
       ) {
         deltaNull += 0.40;
       }
+
       const prevNull = mem.logOdds.get('NULL') ?? 0.0;
-      mem.logOdds.set('NULL', clamp(ZMIF_GAMMA * prevNull + deltaNull, -ZMIF_L_MAX, ZMIF_L_MAX));
+      let nextNull = clamp(ZMIF_GAMMA * prevNull + deltaNull, -ZMIF_L_MAX, ZMIF_L_MAX);
+
+      // 1v1 Seg-Only Zero-Ghost Guard on Null class
+      if (
+        peerList.length === 1 &&
+        tracks.length === 1 &&
+        track.keypoints === null &&
+        !hasPoseLoweredArms &&
+        track.phoneUpScore >= 0.45 &&
+        (!anyPeerHasGallery || maxReidAcrossPeers > -0.28)
+      ) {
+        nextNull = Math.min(nextNull, 0);
+      }
+
+      mem.logOdds.set('NULL', nextNull);
     }
 
     // 2. Softmax posteriors + Global 1-to-1 Hungarian Assignment with K dummy Null columns
@@ -580,7 +749,6 @@ export class ZmifIdentityEngine {
         const mem = this.trackMem.get(track.trackId)!;
         const nullLog = mem.logOdds.get('NULL') ?? 0;
 
-        // Numerically stable softmax
         let maxLog = nullLog;
         const peerLogs: number[] = new Array(N);
         for (let j = 0; j < N; j++) {
@@ -612,7 +780,6 @@ export class ZmifIdentityEngine {
           topCandidates: ranked,
         });
 
-        // Build K x (N + K) cost matrix: columns [0..N-1] are real peers, [N..N+K-1] are dummy NULL columns
         const row = new Array<number>(N + K);
         const bystanderPenalty = nullProb >= ZMIF_BYSTANDER_REJECT_MIN ? 12.0 : 0.0;
         for (let j = 0; j < N; j++) {
@@ -635,7 +802,6 @@ export class ZmifIdentityEngine {
         const assignedPeerId = isNullAssigned ? null : peerList[col].peerId;
         const assignedProb = isNullAssigned ? post.nullProb : post.peerProbs[col];
 
-        // Margin against second-best competing class (either next peer or NULL)
         let secondBest = post.nullProb;
         if (isNullAssigned) {
           secondBest = post.topCandidates[0]?.prob ?? 0;
@@ -676,7 +842,7 @@ export class ZmifIdentityEngine {
           status,
         });
 
-        // 3. Online Indoor Compass Bias Learning when high-confidence lock + mutual sighting + valid compasses
+        // 3. Online Indoor Compass Bias Learning
         if (selfHasCompass && assignedPeerId !== null && assignedProb > 0.80 && margin > 0.20) {
           const peer = this.peers.get(assignedPeerId);
           const facing = track.facingScore ?? 0.5;
@@ -699,8 +865,7 @@ export class ZmifIdentityEngine {
   }
 
   /**
-   * Evaluates player identity at shot trigger time using the 3-Tier Cold-Start Policy
-   * from 02-core-algorithm-z-mif-and-occlusion.md §3.4.
+   * Evaluates player identity at shot trigger time using the 3-Tier Cold-Start Policy.
    */
   public evaluateShotIdentity(
     track: TrackedTarget,
@@ -737,7 +902,7 @@ export class ZmifIdentityEngine {
         .slice(0, 2)
         .map((peerId) => ({ peerId, prob: 1 / (this.peers.size + 1) }));
 
-    // Tier 3: Bystander Rejection (always safe, even in 1v1!)
+    // Tier 3: Bystander Rejection (Pose lowered arms OR strong clothing Re-ID mismatch)
     if (nullProb >= ZMIF_BYSTANDER_REJECT_MIN) {
       return {
         decision: 'BYSTANDER_REJECTED',
@@ -770,10 +935,10 @@ export class ZmifIdentityEngine {
       };
     }
 
-    // Spec §3.4 1v1 Fast-Path: with 1 remote peer & non-bystander, lock immediately when:
+    // 1v1 Fast-Path: with 1 remote peer & non-bystander, lock immediately when:
     //  - holding phone up (phoneUp >= 0.65),
     //  - peeking head/shoulders facing camera over cover (wrists occluded), OR
-    //  - pose model is off on mobile (`keypoints === null`, neutral phoneUp === 0.50 -> non-bystander!).
+    //  - pose model is off on mobile (`keypoints === null`, neutral phoneUp >= 0.48)
     const isPeekingOverCoverFacing =
       track.isPartiallyOccluded &&
       track.phoneUpScore >= 0.40 &&
@@ -794,9 +959,10 @@ export class ZmifIdentityEngine {
         nullPosterior: nullProb,
         topCandidates: [{ peerId: solePeerId, prob: effectivePosterior }],
         pendingShotId: null,
-        reason: isPeekingOverCoverFacing && track.phoneUpScore < 0.65
-          ? `1v1 PEEK LOCK P${solePeerId}`
-          : `1v1 LOCK P${solePeerId} (phoneUp ${(track.phoneUpScore * 100).toFixed(0)}%)`,
+        reason:
+          isPeekingOverCoverFacing && track.phoneUpScore < 0.65
+            ? `1v1 PEEK LOCK P${solePeerId}`
+            : `1v1 LOCK P${solePeerId} (phoneUp ${(track.phoneUpScore * 100).toFixed(0)}%)`,
       };
     }
 
@@ -853,7 +1019,8 @@ export class ZmifIdentityEngine {
 
   private computeKinematicScore(
     visVert: number[],
-    visHoriz: number[],
+    visHorizAccel: number[],
+    visHorizEnergy: number[],
     visYaw: number[],
     peerSamples: PeerKinSample[],
   ): { score: number; active: boolean; peerMoving: boolean } {
@@ -866,14 +1033,18 @@ export class ZmifIdentityEngine {
     const imuYaw = peerSamples.map((s) => s.yawRateRad);
 
     const resV = computeLagTolerantChannelNCC(visVert, imuVert, ZMIF_MAX_LAG_SAMPLES);
-    const resH = computeLagTolerantChannelNCC(visHoriz, imuHoriz, ZMIF_MAX_LAG_SAMPLES);
+    // Physically matched horizontal acceleration NCC + step-energy NCC fallback
+    const resHAccel = computeLagTolerantChannelNCC(visHorizAccel, imuHoriz, ZMIF_MAX_LAG_SAMPLES);
+    const resHEnergy = computeLagTolerantChannelNCC(visHorizEnergy, imuHoriz, ZMIF_MAX_LAG_SAMPLES);
+    const useAccelH = resHAccel.stdX > 0.25 && resHAccel.ncc >= resHEnergy.ncc;
+    const resH = useAccelH ? resHAccel : resHEnergy;
+
     const resY = computeLagTolerantChannelNCC(visYaw, imuYaw, ZMIF_MAX_LAG_SAMPLES);
 
     const peerMoving = resV.stdU > 0.15 || resH.stdU > 0.08 || resY.stdU > 0.08;
 
-    // Variance gates prevent correlating static noise
     const gV = sigmoid((resV.stdX - 0.35) / 0.15);
-    const gH = sigmoid((resH.stdX - 0.08) / 0.04);
+    const gH = sigmoid((resH.stdX - (useAccelH ? 0.30 : 0.08)) / (useAccelH ? 0.14 : 0.04));
     const gY = sigmoid((resY.stdX - 0.15) / 0.08);
 
     const wSum = ALPHA_VERT * gV + ALPHA_HORIZ * gH + ALPHA_YAW * gY;
@@ -910,18 +1081,22 @@ export class ZmifIdentityEngine {
   }
 
   private consumeActionSyncBoost(track: TrackedTarget, peer: PeerState, nowMs: number): number {
-    if (track.phoneUpScore < 0.50 || peer.recentShots.length === 0) return 0;
+    if (track.phoneUpScore < 0.48 || peer.recentShots.length === 0) return 0;
     let boost = 0;
     for (const ev of peer.recentShots) {
       if (Math.abs(nowMs - ev.localTsMs) <= 100 && !ev.consumedByTracks.has(track.trackId)) {
         ev.consumedByTracks.add(track.trackId);
-        // Exact +1.8 impulsive log-odds boost per synchronized shot event
         boost += 1.8;
       }
     }
     return boost;
   }
 
+  /**
+   * Lighting-robust CIE-Lab + optional 64D embedding Re-ID scorer.
+   * Weights chromaticity (a*, b*) heavily over luminance (L*) so outdoor shadow/sun changes don't
+   * fool clothing matching, while different shirt/jacket colors cleanly separate friends from bystanders!
+   */
   private computeOnlineReIdScore(mem: TrackMemory, peer: PeerState): number {
     if (peer.reidGallery.length === 0) return 0;
     let bestSim = -1;
@@ -929,7 +1104,7 @@ export class ZmifIdentityEngine {
     for (const view of peer.reidGallery) {
       let embSim = 0;
       let hasEmb = false;
-      if (mem.emb64 && mem.emb64.length === 64) {
+      if (mem.emb64 && mem.emb64.length === 64 && view.emb64 && view.emb64.length === 64) {
         let dot = 0;
         for (let i = 0; i < 64; i++) dot += mem.emb64[i] * view.emb64[i];
         embSim = clamp(dot, -1, 1);
@@ -938,19 +1113,25 @@ export class ZmifIdentityEngine {
 
       let labSim = 0;
       let hasLab = false;
-      if (mem.lab6 && mem.lab6.length === 6) {
-        let distSq = 0;
-        for (let i = 0; i < 6; i++) {
-          const d = (mem.lab6[i] - view.lab6[i]) / 255;
-          distSq += d * d;
-        }
-        labSim = Math.exp(-distSq * 4.5);
+      if (mem.lab6 && mem.lab6.length >= 6 && view.lab6.length >= 6) {
+        // Upper garment (65% weight) + Lower garment (35% weight), chroma-weighted CIE-Lab
+        const duL = (mem.lab6[0] - view.lab6[0]) / 255;
+        const duA = (mem.lab6[1] - view.lab6[1]) / 255;
+        const duB = (mem.lab6[2] - view.lab6[2]) / 255;
+        const dlL = (mem.lab6[3] - view.lab6[3]) / 255;
+        const dlA = (mem.lab6[4] - view.lab6[4]) / 255;
+        const dlB = (mem.lab6[5] - view.lab6[5]) / 255;
+
+        const dUpSq = 0.35 * duL * duL + 1.55 * duA * duA + 1.55 * duB * duB;
+        const dLoSq = 0.35 * dlL * dlL + 1.55 * dlA * dlA + 1.55 * dlB * dlB;
+        const weightedDistSq = 0.65 * dUpSq + 0.35 * dLoSq;
+        labSim = Math.exp(-weightedDistSq * 14.0);
         hasLab = true;
       }
 
       const sim =
         hasEmb && hasLab
-          ? 0.80 * embSim + 0.20 * labSim
+          ? 0.72 * embSim + 0.28 * labSim
           : hasEmb
             ? embSim
             : hasLab
@@ -969,7 +1150,6 @@ export class ZmifIdentityEngine {
       peer.compassBiasSamples = 1;
       return;
     }
-    // Faster warm-up for first 10 samples, then smooth 0.05 EMA
     const lr = peer.compassBiasSamples < 10 ? 0.22 : alpha;
     const sinMix = (1 - lr) * Math.sin(peer.compassBiasRad) + lr * Math.sin(measuredBiasRad);
     const cosMix = (1 - lr) * Math.cos(peer.compassBiasRad) + lr * Math.cos(measuredBiasRad);
@@ -1020,11 +1200,10 @@ export class ZmifIdentityEngine {
         continue;
       }
 
-      // Also resolve via 1v1 fast-path if phoneUp became visible during the 1.5s window
       if (
         this.peers.size === 1 &&
         track &&
-        track.phoneUpScore >= 0.65 &&
+        (track.phoneUpScore >= 0.65 || (track.keypoints === null && track.phoneUpScore >= 0.48)) &&
         (assign?.nullPosterior ?? 0) < 0.55
       ) {
         const solePeerId = this.peers.keys().next().value as number;

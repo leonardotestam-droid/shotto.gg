@@ -61,8 +61,11 @@ function sendStaticFile(
   res.setHeader('Content-Type', contentType);
   res.setHeader('Content-Length', String(stat.size));
 
-  if (ext === '.html') {
+  if (ext === '.html' || pathname === '/sw.js') {
     res.setHeader('Cache-Control', 'no-cache');
+    if (pathname === '/sw.js') {
+      res.setHeader('Service-Worker-Allowed', '/');
+    }
   } else if (
     pathname.startsWith('/assets/') ||
     pathname.startsWith('/models/') ||
@@ -104,6 +107,22 @@ const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
     res.end(JSON.stringify({ lanIps: [], primaryLanIp: null }));
+    return;
+  }
+
+  if (pathname === '/api/ice-config') {
+    const stunUrls = ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'];
+    const turnUrl = (process.env.TURN_URL || '').trim();
+    const turnUsername = (process.env.TURN_USERNAME || '').trim();
+    const turnCredential = (process.env.TURN_CREDENTIAL || '').trim();
+    const turnServer =
+      turnUrl.length > 0
+        ? { urls: turnUrl, username: turnUsername, credential: turnCredential }
+        : null;
+    res.statusCode = 200;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(JSON.stringify({ stunUrls, turnServer }));
     return;
   }
 

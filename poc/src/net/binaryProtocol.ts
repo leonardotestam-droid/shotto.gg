@@ -1,12 +1,13 @@
 import type { LoadoutType } from '../audio/tactileAudio';
 import type { HitZone } from '../cv/types';
 
-/** Exact binary packet IDs from 03-system-architecture-and-webrtc.md §4.2 */
+/** Exact binary packet IDs from 03-system-architecture-and-webrtc.md §4.2 + State Sync heartbeat */
 export const PKT_TYPE_KINEMATIC_TELEMETRY = 0x01;
 export const PKT_TYPE_SHOT_EVENT = 0x02;
 export const PKT_TYPE_HIT_CONFIRM = 0x03;
 export const PKT_TYPE_REID_SIGNATURE = 0x04;
 export const PKT_TYPE_CLOCK_SYNC = 0x05;
+export const PKT_TYPE_STATE_SYNC = 0x06;
 
 /** Exact wire payload sizes (bytes, Little-Endian) */
 export const SIZE_KINEMATIC_TELEMETRY = 44;
@@ -14,6 +15,7 @@ export const SIZE_SHOT_EVENT = 48;
 export const SIZE_HIT_CONFIRM = 24;
 export const SIZE_REID_SIGNATURE = 80;
 export const SIZE_CLOCK_SYNC = 20;
+export const SIZE_STATE_SYNC = 24;
 
 /** Estimated SCTP + DTLS + UDP wire overhead per datagram for bandwidth telemetry */
 export const WEBRTC_DATAGRAM_OVERHEAD_BYTES = 28;
@@ -41,12 +43,21 @@ export const RES_MODE_REJECTED_BYSTANDER = 3;
 export const RES_MODE_REJECTED_COVER = 4;
 export const RES_MODE_RESPAWN_SYNC = 5;
 export const RES_MODE_MATCH_RESET = 6;
+export const RES_MODE_REJECTED_SPAWN_SHIELD = 7;
+export const RES_MODE_REJECTED_VICTIM_DEAD = 8;
+export const RES_MODE_RESYNC_REQUIRED = 9;
 
 /** Match state flags packed inside PKT_HIT_CONFIRM.rsv byte 2 */
 export const HIT_FLAG_ELIMINATED = 1 << 0;
 export const HIT_FLAG_MATCH_OVER = 1 << 1;
 export const HIT_FLAG_RESPAWNED = 1 << 2;
 export const HIT_FLAG_SHOOTER_WINS = 1 << 3;
+export const HIT_FLAG_RESYNC_CLOCK = 1 << 4;
+
+/** Bitflags packed inside PKT_STATE_SYNC byte 3 */
+export const STATE_FLAG_HOST_ALIVE = 1 << 0;
+export const STATE_FLAG_GUEST_ALIVE = 1 << 1;
+export const STATE_FLAG_MATCH_OVER = 1 << 2;
 
 export const WEAPON_TO_ID: Record<LoadoutType, number> = {
   rifle: 0,
@@ -164,12 +175,33 @@ export interface ClockSyncPacket {
   t2HostRecvMs: number;
 }
 
+/** Authoritative 2 Hz State Reconciliation Heartbeat (24 bytes Little-Endian with CRC-16). */
+export interface StateSyncPacket {
+  type: typeof PKT_TYPE_STATE_SYNC;
+  hostPeerId: number;
+  guestPeerId: number;
+  hostHp: number;
+  guestHp: number;
+  hostAlive: boolean;
+  guestAlive: boolean;
+  hostScore: number;
+  guestScore: number;
+  hostRespawnLeftMs: number;
+  guestRespawnLeftMs: number;
+  hostInvulnLeftMs: number;
+  guestInvulnLeftMs: number;
+  matchOver: boolean;
+  winnerPeerId: number;
+  serverTs: number;
+}
+
 export type DecodedPacket =
   | KinematicTelemetryPacket
   | ShotEventPacket
   | HitConfirmPacket
   | ReIdSignaturePacket
-  | ClockSyncPacket;
+  | ClockSyncPacket
+  | StateSyncPacket;
 
 function clampInt(val: number, min: number, max: number): number {
   const r = Math.round(val);
@@ -233,7 +265,6 @@ export function unpackOcclFlags(flags: number): {
 
 /**
  * Encodes PKT_KINEMATIC_TELEMETRY (44 bytes Little-Endian).
- * Optional `outBuffer` enables zero-GC reuse in the 20 Hz telemetry loop.
  */
 export function encodeKinematicTelemetry(
   pkt: Omit<KinematicTelemetryPacket, 'type'>,
@@ -341,7 +372,6 @@ export function encodeShotEvent(
   view.setUint16(38, clampInt(pkt.depthConfX1000, 0, 1000), true);
   view.setUint8(40, pkt.occlFlags & 0xff);
 
-  // Bytes 41..45 remain 0; bytes 46..47 carry CRC-16 over bytes 0..45
   const crc = computeCrc16(bytes, 46);
   view.setUint16(46, crc, true);
   return buf;
@@ -405,7 +435,6 @@ export function encodeHitConfirm(
   view.setUint8(15, clampInt(pkt.confByte, 0, 255));
   view.setUint32(16, pkt.stateHash >>> 0, true);
 
-  // Pack shooterScore, victimScore, matchFlags, incomingAngleByte into 4-byte rsv
   const normAngle = ((pkt.incomingAngleDeg % 360) + 360) % 360;
   const angleByte = clampInt((normAngle / 360) * 255, 0, 255);
   view.setUint8(20, clampInt(pkt.shooterScore, 0, 255));
@@ -525,6 +554,74 @@ export function decodeClockSync(buf: ArrayBuffer): ClockSyncPacket | null {
   };
 }
 
+/** Encodes PKT_STATE_SYNC (24 bytes Little-Endian with CRC-16). */
+export function encodeStateSync(
+  pkt: Omit<StateSyncPacket, 'type'>,
+  outBuffer?: ArrayBuffer,
+): ArrayBuffer {
+  const buf = outBuffer && outBuffer.byteLength === SIZE_STATE_SYNC
+    ? outBuffer
+    : new ArrayBuffer(SIZE_STATE_SYNC);
+  const view = new DataView(buf);
+  const bytes = new Uint8Array(buf);
+  bytes.fill(0);
+
+  let flags = 0;
+  if (pkt.hostAlive) flags |= STATE_FLAG_HOST_ALIVE;
+  if (pkt.guestAlive) flags |= STATE_FLAG_GUEST_ALIVE;
+  if (pkt.matchOver) flags |= STATE_FLAG_MATCH_OVER;
+
+  view.setUint8(0, PKT_TYPE_STATE_SYNC);
+  view.setUint8(1, pkt.hostPeerId & 0xff);
+  view.setUint8(2, pkt.guestPeerId & 0xff);
+  view.setUint8(3, flags & 0xff);
+  view.setUint8(4, pkt.winnerPeerId & 0xff);
+  view.setUint8(5, clampInt(pkt.hostScore, 0, 255));
+  view.setUint8(6, clampInt(pkt.guestScore, 0, 255));
+  view.setUint8(7, clampInt(pkt.hostHp, 0, 255));
+  view.setUint8(8, clampInt(pkt.guestHp, 0, 255));
+  view.setUint8(9, 0);
+  view.setUint16(10, clampInt(pkt.hostRespawnLeftMs, 0, 65535), true);
+  view.setUint16(12, clampInt(pkt.guestRespawnLeftMs, 0, 65535), true);
+  view.setUint16(14, clampInt(pkt.hostInvulnLeftMs, 0, 65535), true);
+  view.setUint16(16, clampInt(pkt.guestInvulnLeftMs, 0, 65535), true);
+  view.setUint32(18, pkt.serverTs >>> 0, true);
+
+  const crc = computeCrc16(bytes, 22);
+  view.setUint16(22, crc, true);
+  return buf;
+}
+
+export function decodeStateSync(buf: ArrayBuffer): StateSyncPacket | null {
+  if (buf.byteLength !== SIZE_STATE_SYNC) return null;
+  const view = new DataView(buf);
+  if (view.getUint8(0) !== PKT_TYPE_STATE_SYNC) return null;
+
+  const bytes = new Uint8Array(buf);
+  const expectedCrc = view.getUint16(22, true);
+  if (expectedCrc !== computeCrc16(bytes, 22)) return null;
+
+  const flags = view.getUint8(3);
+  return {
+    type: PKT_TYPE_STATE_SYNC,
+    hostPeerId: view.getUint8(1),
+    guestPeerId: view.getUint8(2),
+    hostAlive: (flags & STATE_FLAG_HOST_ALIVE) !== 0,
+    guestAlive: (flags & STATE_FLAG_GUEST_ALIVE) !== 0,
+    matchOver: (flags & STATE_FLAG_MATCH_OVER) !== 0,
+    winnerPeerId: view.getUint8(4),
+    hostScore: view.getUint8(5),
+    guestScore: view.getUint8(6),
+    hostHp: view.getUint8(7),
+    guestHp: view.getUint8(8),
+    hostRespawnLeftMs: view.getUint16(10, true),
+    guestRespawnLeftMs: view.getUint16(12, true),
+    hostInvulnLeftMs: view.getUint16(14, true),
+    guestInvulnLeftMs: view.getUint16(16, true),
+    serverTs: view.getUint32(18, true),
+  };
+}
+
 /** Universal binary dispatcher by byte 0 packet type. */
 export function decodeBinaryPacket(buf: ArrayBuffer): DecodedPacket | null {
   if (buf.byteLength < 1) return null;
@@ -540,6 +637,8 @@ export function decodeBinaryPacket(buf: ArrayBuffer): DecodedPacket | null {
       return decodeReIdSignature(buf);
     case PKT_TYPE_CLOCK_SYNC:
       return decodeClockSync(buf);
+    case PKT_TYPE_STATE_SYNC:
+      return decodeStateSync(buf);
     default:
       return null;
   }

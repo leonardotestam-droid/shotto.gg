@@ -392,6 +392,47 @@ export class TactileAudioEngine {
     }
   }
 
+  /** Distinct crystalline metallic deflect SFX when hitting an opponent's 1.2s spawn shield. */
+  public playShieldDeflect(): void {
+    this.vibrate([10, 18, 12]);
+    if (this.muted) return;
+    this.unlock();
+    if (!this.ctx) return;
+
+    const now = this.ctx.currentTime;
+    for (const [f0, f1, delay, vol] of [
+      [1320, 880, 0, 0.16],
+      [1975, 1480, 0.018, 0.12],
+    ] as const) {
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f0, now + delay);
+      osc.frequency.exponentialRampToValueAtTime(f1, now + delay + 0.095);
+      gain.gain.setValueAtTime(vol, now + delay);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.105);
+      osc.connect(gain).connect(this.ctx.destination);
+      osc.start(now + delay);
+      osc.stop(now + delay + 0.11);
+    }
+  }
+
+  /** Ultra-discreet 18 ms optical micro-tick on reticle transition into HEAD lock. */
+  public playHeadLockTick(): void {
+    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(1980, now);
+    osc.frequency.exponentialRampToValueAtTime(2420, now + 0.016);
+    gain.gain.setValueAtTime(0.032, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.02);
+    osc.connect(gain).connect(this.ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.024);
+  }
+
   private vibrate(pattern: number[]): void {
     try {
       if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {

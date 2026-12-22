@@ -18,14 +18,13 @@ export interface PackedMaskReadback {
   usedExternalTexture: boolean;
 }
 
-const INPUT_SIZE = 640;
 const MAX_GPU_INSTANCES = 6;
 const PROTO_C = 32;
 
 /**
  * WGSL Shader 1A: Zero-Copy HTMLVideoElement (texture_external) ->
- *   1) Letterboxed 640x640 NCHW Float32 GPUBuffer (directly wrapped by ort.Tensor.fromGpuBuffer)
- *   2) Sharp Guide RGB texture (e.g. 320x180 landscape or 180x320 portrait) for Bilateral Edge Tightening
+ *   1) Visible-Viewport Cropped + Letterboxed NCHW Float32 GPUBuffer (directly wrapped by ort.Tensor.fromGpuBuffer)
+ *   2) Sharp Guide RGB texture matching the active viewport crop for Bilateral Edge Tightening
  */
 const PREPROCESS_EXTERNAL_WGSL = /* wgsl */ `
 struct PrepParams {
@@ -37,6 +36,10 @@ struct PrepParams {
   inputSize: u32,
   guideW: u32,
   guideH: u32,
+  cropU0: f32,
+  cropV0: f32,
+  cropUW: f32,
+  cropVH: f32,
 };
 
 @group(0) @binding(0) var<uniform> p: PrepParams;
@@ -54,7 +57,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var rgb = vec3<f32>(0.447, 0.447, 0.447); // YOLO letterbox gray 114/255
   if (fx >= 0.0 && fx <= 1.0 && fy >= 0.0 && fy <= 1.0) {
-    rgb = textureSampleBaseClampToEdge(extTex, samp, vec2<f32>(fx, fy)).rgb;
+    let sampleUv = vec2<f32>(p.cropU0 + fx * p.cropUW, p.cropV0 + fy * p.cropVH);
+    rgb = textureSampleBaseClampToEdge(extTex, samp, sampleUv).rgb;
   }
 
   let plane = p.inputSize * p.inputSize;
@@ -71,6 +75,10 @@ struct GuideParams {
   guideH: u32,
   _pad0: u32,
   _pad1: u32,
+  cropU0: f32,
+  cropV0: f32,
+  cropUW: f32,
+  cropVH: f32,
 };
 
 @group(0) @binding(0) var<uniform> p: GuideParams;
@@ -83,7 +91,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= p.guideW || gid.y >= p.guideH) {
     return;
   }
-  let uv = vec2<f32>((f32(gid.x) + 0.5) / f32(p.guideW), (f32(gid.y) + 0.5) / f32(p.guideH));
+  let localUv = vec2<f32>((f32(gid.x) + 0.5) / f32(p.guideW), (f32(gid.y) + 0.5) / f32(p.guideH));
+  let uv = vec2<f32>(p.cropU0 + localUv.x * p.cropUW, p.cropV0 + localUv.y * p.cropVH);
   let c = clamp(textureSampleBaseClampToEdge(extTex, samp, uv).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
   let r = u32(round(c.r * 255.0));
   let g = u32(round(c.g * 255.0));
@@ -105,6 +114,10 @@ struct PrepParams {
   inputSize: u32,
   guideW: u32,
   guideH: u32,
+  cropU0: f32,
+  cropV0: f32,
+  cropUW: f32,
+  cropVH: f32,
 };
 
 @group(0) @binding(0) var<uniform> p: PrepParams;
@@ -122,7 +135,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   var rgb = vec3<f32>(0.447, 0.447, 0.447);
   if (fx >= 0.0 && fx <= 1.0 && fy >= 0.0 && fy <= 1.0) {
-    rgb = textureSampleLevel(srcTex, samp, vec2<f32>(fx, fy), 0.0).rgb;
+    let sampleUv = vec2<f32>(p.cropU0 + fx * p.cropUW, p.cropV0 + fy * p.cropVH);
+    rgb = textureSampleLevel(srcTex, samp, sampleUv, 0.0).rgb;
   }
 
   let plane = p.inputSize * p.inputSize;
@@ -139,6 +153,10 @@ struct GuideParams {
   guideH: u32,
   _pad0: u32,
   _pad1: u32,
+  cropU0: f32,
+  cropV0: f32,
+  cropUW: f32,
+  cropVH: f32,
 };
 
 @group(0) @binding(0) var<uniform> p: GuideParams;
@@ -151,7 +169,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= p.guideW || gid.y >= p.guideH) {
     return;
   }
-  let uv = vec2<f32>((f32(gid.x) + 0.5) / f32(p.guideW), (f32(gid.y) + 0.5) / f32(p.guideH));
+  let localUv = vec2<f32>((f32(gid.x) + 0.5) / f32(p.guideW), (f32(gid.y) + 0.5) / f32(p.guideH));
+  let uv = vec2<f32>(p.cropU0 + localUv.x * p.cropUW, p.cropV0 + localUv.y * p.cropVH);
   let c = clamp(textureSampleLevel(srcTex, samp, uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
   let r = u32(round(c.r * 255.0));
   let g = u32(round(c.g * 255.0));
@@ -161,8 +180,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 /**
- * WGSL Shader 2: High-Res (320px longest side) Prototype Mask Assembly directly from ONNX output1 GPU buffer!
- * Outputs per-pixel best instance slot (1..N) + raw sigmoid probability, eliminating 3.2 MB output1 CPU readback!
+ * WGSL Shader 2: High-Res Prototype Mask Assembly directly from ONNX output1 GPU buffer!
  */
 const MASK_ASSEMBLE_WGSL = /* wgsl */ `
 struct MaskParams {
@@ -199,7 +217,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var bestId: u32 = 0u;
   var bestProb: f32 = 0.0;
 
-  // Map video UV -> letterboxed model space -> prototype 160x160 grid (bilinear)
   let xModel = p.padX + uNorm * p.srcW * p.scale;
   let yModel = p.padY + vNorm * p.srcH * p.scale;
   let pxF = (xModel / p.inputSize) * f32(p.protoW) - 0.5;
@@ -249,9 +266,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 /**
- * WGSL Shader 3: High-Res Joint Bilateral RGB-Guided Edge Tightening + Contrast-Aware Cover Snap + Compact Packing!
- * Packs output into 1 u32 per 2 pixels (16 bits per pixel: low 8 bits = instId, high 8 bits = prob 0..255),
- * cutting GPU->CPU readback to ~115 KB total for all detected players!
+ * WGSL Shader 3: High-Res Joint Bilateral RGB-Guided Edge Tightening + Compact Packing.
  */
 const MASK_BILATERAL_PACK_WGSL = /* wgsl */ `
 struct BilatParams {
@@ -289,7 +304,6 @@ fn evalPixel(cx: i32, cy: i32) -> u32 {
     return (id & 255u) | ((pb & 255u) << 8u);
   }
 
-  // Only execute 5x5 bilateral filter near silhouette boundaries (huge GPU savings!)
   var isEdge = centerProb > 0.03 && centerProb < 0.96;
   if (!isEdge) {
     let l = rawProb[u32(cy) * p.maskW + u32(max(cx - 1, 0))];
@@ -338,9 +352,9 @@ fn evalPixel(cx: i32, cy: i32) -> u32 {
     if (wSum > 1e-6) {
       finalProb = acc / wSum;
     }
-    // Contrast-aware morphological polish: suppress isolated 1px sofa-bleed specks
-    if (finalProb >= 0.45 && fgCount <= 3u) {
-      finalProb = finalProb * 0.4;
+    // Suppress isolated 1px specks only when surrounded by near-zero foreground
+    if (finalProb >= 0.45 && fgCount <= 2u) {
+      finalProb = finalProb * 0.45;
     }
     if (finalProb >= 0.50 && finalId == 0u) {
       finalId = dominantId;
@@ -395,12 +409,8 @@ export function computeAspectNormalizedMaskDims(
 }
 
 /**
- * Full WebGPU Zero-Copy Compute Pipeline running on the shared Three.js + ORT GPUDevice.
- * Eliminates:
- *  - 640x640 CPU getImageData() stalls on Main Thread
- *  - 4.9 MB CPU->GPU NCHW tensor upload
- *  - 3.2 MB GPU->CPU output1 prototype readback
- *  - JS mask assembly & 5x5 bilateral loops
+ * Full WebGPU Zero-Copy Compute Pipeline supporting dynamic model input size (320..640)
+ * and zero-copy Visible-Viewport Cropping (`cropUv`) directly inside WGSL!
  */
 export class WebGpuVisionComputePipeline {
   private sampler: GPUSampler;
@@ -411,6 +421,8 @@ export class WebGpuVisionComputePipeline {
   private maskAssemblePipe: GPUComputePipeline;
   private maskBilateralPipe: GPUComputePipeline;
 
+  private readonly inputSize: number;
+
   // Persistent GPU buffers (zero per-frame allocations)
   private nchwBuffer: GPUBuffer;
   private prepUniformBuf: GPUBuffer;
@@ -419,7 +431,7 @@ export class WebGpuVisionComputePipeline {
   private bilatUniformBuf: GPUBuffer;
   private instUploadBuf: GPUBuffer;
 
-  // Dynamic size-matched buffers for current aspect ratio (e.g. 320x180 or 180x320)
+  // Dynamic size-matched buffers for current aspect ratio
   private maskW = 0;
   private maskH = 0;
   private guideRgbBuf: GPUBuffer | null = null;
@@ -430,7 +442,7 @@ export class WebGpuVisionComputePipeline {
   private guideReadStaging: GPUBuffer | null = null;
   private cachedBilatBg: GPUBindGroup | null = null;
 
-  // Fallback 2D source texture for canvas or browsers where importExternalTexture rejects/blanks frame
+  // Fallback 2D source texture
   private fallbackSrcTex: GPUTexture | null = null;
   private fallbackSrcW = 0;
   private fallbackSrcH = 0;
@@ -443,7 +455,8 @@ export class WebGpuVisionComputePipeline {
   private cachedAmbientRgb: [number, number, number] = [0.6, 0.6, 0.6];
   private cachedAmbientLum = 0.6;
 
-  constructor(private device: GPUDevice) {
+  constructor(private device: GPUDevice, inputSize = 640) {
+    this.inputSize = inputSize;
     this.sampler = device.createSampler({
       magFilter: 'linear',
       minFilter: 'linear',
@@ -477,15 +490,15 @@ export class WebGpuVisionComputePipeline {
     });
 
     this.nchwBuffer = device.createBuffer({
-      size: 3 * INPUT_SIZE * INPUT_SIZE * 4,
+      size: 3 * inputSize * inputSize * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     this.prepUniformBuf = device.createBuffer({
-      size: 32,
+      size: 48,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.guideUniformBuf = device.createBuffer({
-      size: 16,
+      size: 32,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.maskUniformBuf = device.createBuffer({
@@ -506,6 +519,10 @@ export class WebGpuVisionComputePipeline {
     return this.nchwBuffer;
   }
 
+  public getInputSize(): number {
+    return this.inputSize;
+  }
+
   private ensureMaskBuffers(maskW: number, maskH: number): void {
     if (this.maskW === maskW && this.maskH === maskH && this.guideRgbBuf) return;
     this.guideRgbBuf?.destroy();
@@ -518,7 +535,7 @@ export class WebGpuVisionComputePipeline {
     this.maskW = maskW;
     this.maskH = maskH;
     const pixels = maskW * maskH;
-    const packedBytes = Math.ceil(pixels / 2) * 4; // 2 bytes per pixel packed into u32 pairs
+    const packedBytes = Math.ceil(pixels / 2) * 4;
 
     this.guideRgbBuf = this.device.createBuffer({
       size: pixels * 4,
@@ -540,12 +557,10 @@ export class WebGpuVisionComputePipeline {
       size: packedBytes,
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
-    // Small sample slice of guide buffer for ambient room light estimation (~4 KB every 6th tick)
     this.guideReadStaging = this.device.createBuffer({
       size: Math.min(pixels * 4, 4096),
       usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
-    // Cache static bilateral BindGroup once per mask resolution (eliminates per-frame GPU BindGroup churn!)
     this.cachedBilatBg = this.device.createBindGroup({
       layout: this.maskBilateralPipe.getBindGroupLayout(0),
       entries: [
@@ -560,18 +575,22 @@ export class WebGpuVisionComputePipeline {
   }
 
   /**
-   * Executes Zero-Copy WGSL Preprocessing (Video/Canvas -> NCHW GPU Buffer + High-Res RGB Guide Buffer).
+   * Executes Zero-Copy WGSL Preprocessing (Video/Canvas -> Visible-Cropped NCHW GPU Buffer + High-Res RGB Guide Buffer).
    */
   public preprocessSourceToGpu(
     source: HTMLVideoElement | HTMLCanvasElement,
     lb: LetterboxMeta,
     maxMaskSide = 320,
+    rawSourceWidth?: number,
+    rawSourceHeight?: number,
   ): { maskW: number; maskH: number; usedExternalTexture: boolean } {
     const { maskW, maskH } = computeAspectNormalizedMaskDims(lb.srcWidth, lb.srcHeight, maxMaskSide);
     this.ensureMaskBuffers(maskW, maskH);
 
-    // Upload uniforms
-    const prepData = new ArrayBuffer(32);
+    const crop = lb.cropUv ?? { x: 0, y: 0, w: 1, h: 1 };
+
+    // Upload uniforms (48 bytes)
+    const prepData = new ArrayBuffer(48);
     const prepF = new Float32Array(prepData);
     const prepU = new Uint32Array(prepData);
     prepF[0] = lb.srcWidth;
@@ -582,16 +601,28 @@ export class WebGpuVisionComputePipeline {
     prepU[5] = lb.inputSize;
     prepU[6] = maskW;
     prepU[7] = maskH;
+    prepF[8] = crop.x;
+    prepF[9] = crop.y;
+    prepF[10] = crop.w;
+    prepF[11] = crop.h;
     this.device.queue.writeBuffer(this.prepUniformBuf, 0, prepData);
 
-    const guideU = new Uint32Array([maskW, maskH, 0, 0]);
-    this.device.queue.writeBuffer(this.guideUniformBuf, 0, guideU);
+    const guideBuf = new ArrayBuffer(32);
+    const guideU = new Uint32Array(guideBuf);
+    const guideF = new Float32Array(guideBuf);
+    guideU[0] = maskW;
+    guideU[1] = maskH;
+    guideU[2] = 0;
+    guideU[3] = 0;
+    guideF[4] = crop.x;
+    guideF[5] = crop.y;
+    guideF[6] = crop.w;
+    guideF[7] = crop.h;
+    this.device.queue.writeBuffer(this.guideUniformBuf, 0, guideBuf);
 
     let usedExternalTexture = false;
     let extTex: GPUExternalTexture | null = null;
 
-    // Fast path: True Zero-Copy importExternalTexture on HTMLVideoElement (iOS Safari Metal & Android Chrome!)
-    // Automatically bypassed if WebKit returns blank all-zero frames for 3 consecutive checks.
     if (
       !this.externalTextureDisabled &&
       source instanceof HTMLVideoElement &&
@@ -608,6 +639,7 @@ export class WebGpuVisionComputePipeline {
     }
 
     const encoder = this.device.createCommandEncoder();
+    const wgInput = Math.ceil(this.inputSize / 8);
 
     if (extTex) {
       const prepBg = this.device.createBindGroup({
@@ -632,34 +664,35 @@ export class WebGpuVisionComputePipeline {
       const pass = encoder.beginComputePass();
       pass.setPipeline(this.prepExtPipe);
       pass.setBindGroup(0, prepBg);
-      pass.dispatchWorkgroups(Math.ceil(INPUT_SIZE / 8), Math.ceil(INPUT_SIZE / 8));
+      pass.dispatchWorkgroups(wgInput, wgInput);
 
       pass.setPipeline(this.guideExtPipe);
       pass.setBindGroup(0, guideBg);
       pass.dispatchWorkgroups(Math.ceil(maskW / 8), Math.ceil(maskH / 8));
       pass.end();
     } else {
-      // GPU Texture2D path via copyExternalImageToTexture (still 0 CPU getImageData!)
+      const texW = rawSourceWidth ?? (source instanceof HTMLVideoElement ? source.videoWidth : source.width);
+      const texH = rawSourceHeight ?? (source instanceof HTMLVideoElement ? source.videoHeight : source.height);
       if (
         !this.fallbackSrcTex ||
-        this.fallbackSrcW !== lb.srcWidth ||
-        this.fallbackSrcH !== lb.srcHeight
+        this.fallbackSrcW !== texW ||
+        this.fallbackSrcH !== texH
       ) {
         this.fallbackSrcTex?.destroy();
         this.fallbackSrcTex = this.device.createTexture({
-          size: [lb.srcWidth, lb.srcHeight],
+          size: [texW, texH],
           format: 'rgba8unorm',
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
         });
-        this.fallbackSrcW = lb.srcWidth;
-        this.fallbackSrcH = lb.srcHeight;
+        this.fallbackSrcW = texW;
+        this.fallbackSrcH = texH;
         this.cachedPrepTexBg = null;
         this.cachedGuideTexBg = null;
       }
       this.device.queue.copyExternalImageToTexture(
         { source },
         { texture: this.fallbackSrcTex },
-        [lb.srcWidth, lb.srcHeight],
+        [texW, texH],
       );
 
       if (!this.cachedPrepTexBg || !this.cachedGuideTexBg) {
@@ -687,7 +720,7 @@ export class WebGpuVisionComputePipeline {
       const pass = encoder.beginComputePass();
       pass.setPipeline(this.prepTexPipe);
       pass.setBindGroup(0, this.cachedPrepTexBg);
-      pass.dispatchWorkgroups(Math.ceil(INPUT_SIZE / 8), Math.ceil(INPUT_SIZE / 8));
+      pass.dispatchWorkgroups(wgInput, wgInput);
 
       pass.setPipeline(this.guideTexPipe);
       pass.setBindGroup(0, this.cachedGuideTexBg);
@@ -699,10 +732,6 @@ export class WebGpuVisionComputePipeline {
     return { maskW, maskH, usedExternalTexture };
   }
 
-  /**
-   * Executes GPU Prototype Mask Assembly + High-Res Joint Bilateral Edge Tightening + Compact Packing
-   * directly on the ONNX `output1` GPU buffer without ever downloading 3.2 MB of prototypes to CPU!
-   */
   public async assembleAndTightenMasksOnGpu(
     protoGpuBuffer: GPUBuffer,
     protoW: number,
@@ -717,7 +746,6 @@ export class WebGpuVisionComputePipeline {
     const maskH = this.maskH;
 
     if (numInst === 0) {
-      // Verify on initial empty frames that importExternalTexture isn't returning an all-zero blank frame on iOS WebKit!
       if (usedExternalTexture && !this.externalTextureVerified && this.guideReadStaging && this.guideRgbBuf) {
         const enc = this.device.createCommandEncoder();
         const sampleOffset = Math.floor(Math.max(0, this.guideRgbBuf.size - this.guideReadStaging.size) * 0.5) & ~3;
@@ -735,7 +763,6 @@ export class WebGpuVisionComputePipeline {
       };
     }
 
-    // Upload compact per-instance [x1, y1, x2, y2, coeff0..31] (<= 864 bytes!)
     const instArray = new Float32Array(numInst * 36);
     for (let k = 0; k < numInst; k++) {
       const off = k * 36;
@@ -748,7 +775,6 @@ export class WebGpuVisionComputePipeline {
     }
     this.device.queue.writeBuffer(this.instUploadBuf, 0, instArray);
 
-    // Mask assembly uniforms (48 bytes)
     const mBuf = new ArrayBuffer(48);
     const mU = new Uint32Array(mBuf);
     const mF = new Float32Array(mBuf);
@@ -766,7 +792,6 @@ export class WebGpuVisionComputePipeline {
     mF[11] = 0;
     this.device.queue.writeBuffer(this.maskUniformBuf, 0, mBuf);
 
-    // Bilateral edge tightening uniforms (32 bytes)
     const bBuf = new ArrayBuffer(32);
     const bU = new Uint32Array(bBuf);
     const bI = new Int32Array(bBuf);
@@ -774,9 +799,9 @@ export class WebGpuVisionComputePipeline {
     bU[0] = maskW;
     bU[1] = maskH;
     bU[2] = enableBilateral ? 1 : 0;
-    bI[3] = 2; // 5x5 high-res kernel on 320px grid
-    bF[4] = 1 / (2 * 2.0 * 2.0); // sigmaS = 2.0
-    bF[5] = 1 / (2 * 0.075 * 0.075); // sigmaR = 0.075 (razor sharp RGB color edge snap!)
+    bI[3] = 2;
+    bF[4] = 1 / (2 * 2.0 * 2.0);
+    bF[5] = 1 / (2 * 0.075 * 0.075);
     this.device.queue.writeBuffer(this.bilatUniformBuf, 0, bBuf);
 
     const assembleBg = this.device.createBindGroup({
@@ -816,7 +841,6 @@ export class WebGpuVisionComputePipeline {
 
     this.device.queue.submit([encoder.finish()]);
 
-    // Compact ~115 KB readback (vs 3.2 MB prototypes!)
     await this.packedReadStaging!.mapAsync(GPUMapMode.READ);
     const packedCopy = new Uint8Array(this.packedReadStaging!.getMappedRange()).slice(0, maskW * maskH * 2);
     this.packedReadStaging!.unmap();
@@ -858,7 +882,6 @@ export class WebGpuVisionComputePipeline {
           this.externalTextureVerified = true;
           this.consecutiveBlackExtFrames = 0;
         } else if (++this.consecutiveBlackExtFrames >= 3) {
-          // WebKit returned all-black pixels from importExternalTexture -> auto-switch to Texture2D upload!
           this.externalTextureDisabled = true;
         }
       }

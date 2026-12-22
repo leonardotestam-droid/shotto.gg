@@ -73,33 +73,48 @@ function signalingServerPlugin(): Plugin {
     });
   };
 
-  const lanInfoMiddleware = (
+  const apiMiddleware = (
     req: { url?: string },
     res: { statusCode: number; setHeader: (k: string, v: string) => void; end: (b?: Buffer | string) => void },
     next: () => void,
   ) => {
     const rawUrl = req.url || '';
-    if (!rawUrl.startsWith('/api/lan-info')) {
-      next();
+    if (rawUrl.startsWith('/api/lan-info')) {
+      const lanIps = getLanIpv4Addresses();
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.end(JSON.stringify({ lanIps, primaryLanIp: lanIps[0] ?? null }));
       return;
     }
-    const lanIps = getLanIpv4Addresses();
-    res.statusCode = 200;
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.end(JSON.stringify({ lanIps, primaryLanIp: lanIps[0] ?? null }));
+    if (rawUrl.startsWith('/api/ice-config')) {
+      const stunUrls = ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'];
+      const turnUrl = (process.env.TURN_URL || '').trim();
+      const turnUsername = (process.env.TURN_USERNAME || '').trim();
+      const turnCredential = (process.env.TURN_CREDENTIAL || '').trim();
+      const turnServer =
+        turnUrl.length > 0
+          ? { urls: turnUrl, username: turnUsername, credential: turnCredential }
+          : null;
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(JSON.stringify({ stunUrls, turnServer }));
+      return;
+    }
+    next();
   };
 
   return {
     name: 'ar-fps-webrtc-signaling',
     configureServer(server) {
-      server.middlewares.use(lanInfoMiddleware);
+      server.middlewares.use(apiMiddleware);
       if (server.httpServer) {
         attachUpgrade(server.httpServer);
       }
     },
     configurePreviewServer(server) {
-      server.middlewares.use(lanInfoMiddleware);
+      server.middlewares.use(apiMiddleware);
       if (server.httpServer) {
         attachUpgrade(server.httpServer);
       }

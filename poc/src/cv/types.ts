@@ -11,6 +11,14 @@ export interface BBoxNorm {
   h: number;
 }
 
+/** Normalized sub-rectangle inside the raw camera video frame [0..1]. */
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface Keypoint {
   /** Normalized x in [0, 1] */
   x: number;
@@ -32,11 +40,45 @@ export interface PersonMask {
   data: Float32Array;
 }
 
+/** Contour-derived anatomy extracted directly from the exposed silhouette mask (used when Pose is off). */
+export interface MaskAnatomyProfile {
+  headCx: number;
+  headCy: number;
+  headRadiusU: number;
+  headRadiusV: number;
+  neckV: number;
+  shoulderV: number;
+  torsoCx: number;
+  torsoHalfW: number;
+  torsoBottomV: number;
+  topVisV: number;
+  botVisV: number;
+}
+
+/** True physical cover cut analysis derived from silhouette geometry (separates real cover from open air). */
+export interface MaskOcclusionProfile {
+  hasBottomCover: boolean;
+  /** Normalized V coordinate of a sharp horizontal lower-body occlusion cut (sofa, wall, car hood) */
+  bottomCutV: number | null;
+  bottomSpanMinU: number;
+  bottomSpanMaxU: number;
+  bottomShadowMaxV: number;
+  hasLeftCover: boolean;
+  /** Normalized U coordinate of a sharp vertical left-edge occlusion cut (wall corner, pillar, tree) */
+  leftCutU: number | null;
+  hasRightCover: boolean;
+  /** Normalized U coordinate of a sharp vertical right-edge occlusion cut (wall corner, pillar, tree) */
+  rightCutU: number | null;
+  lateralSpanMinV: number;
+  lateralSpanMaxV: number;
+  lateralShadowWidthU: number;
+}
+
 export interface PersonInstance {
   id: number;
   score: number;
   bbox: BBoxNorm;
-  /** Refined person silhouette mask (covering full video UV space at maskWidth x maskHeight) */
+  /** Refined person silhouette mask (covering active CV crop UV space at maskWidth x maskHeight) */
   mask: PersonMask;
   /** Fraction of bbox area filled by refined person mask */
   maskCoverageRatio: number;
@@ -46,6 +88,12 @@ export interface PersonInstance {
   estDistanceM: number;
   /** True when only upper silhouette is visible (e.g. peeking over a sofa) */
   isPartiallyOccluded: boolean;
+  /** Real-time 6-byte CIE-Lab clothing descriptor [L_up, a_up, b_up, L_lo, a_lo, b_lo] */
+  clothingLab6?: Uint8Array | null;
+  /** Cached contour-derived anatomy (computed lazily or per CV frame) */
+  anatomyProfile?: MaskAnatomyProfile;
+  /** Cached physical cover occlusion profile (computed lazily or per CV frame) */
+  occlusionProfile?: MaskOcclusionProfile;
 }
 
 export interface TrackedTarget extends PersonInstance {
@@ -64,7 +112,9 @@ export interface TrackedTarget extends PersonInstance {
   facingScore?: number;
   /** Estimated shoulder/torso orientation angle in radians (for Z-MIF visual yaw rate) */
   shoulderAngleRad?: number;
-  /** Last timestamp (ms) when CV updated this track */
+  /** Exact camera capture timestamp (ms, performance.now()) when this CV frame was sampled */
+  captureTsMs?: number;
+  /** Last timestamp (ms) when CV updated this track (kept synced with captureTsMs for backward compatibility) */
   lastCvTimestampMs: number;
 }
 
@@ -82,7 +132,7 @@ export interface HitEvaluation {
 
 export interface ImuSample {
   timestampMs: number;
-  /** Gyroscope rotation rates in rad/s (camera local frame: pitch X, yaw Y, roll Z) */
+  /** Gyroscope rotation rates in rad/s (camera local frame: wx=pitch-up, wy=yaw-right, wz=roll-cw) */
   wx: number;
   wy: number;
   wz: number;
@@ -117,4 +167,6 @@ export interface LetterboxMeta {
   inputSize: number;
   srcWidth: number;
   srcHeight: number;
+  /** Optional normalized visible-viewport crop inside raw video [0..1] */
+  cropUv?: NormalizedRect;
 }

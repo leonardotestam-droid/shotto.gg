@@ -1,20 +1,28 @@
 import './styles.css';
 import { TactileAudioEngine, type LoadoutType } from './audio/tactileAudio';
+import { lab6ToReidHash8 } from './cv/appearanceReid';
 import { AdaptiveThermalGovernor } from './cv/thermalGovernor';
-import { EgoCompensatedTracker, evaluateShotOnReticle } from './cv/trackerAndHitEngine';
-import type { HitZone, TrackedTarget } from './cv/types';
+import {
+  EgoCompensatedTracker,
+  analyzeMaskOcclusion,
+  evaluateShotOnReticle,
+  extractMaskAnatomyProfile,
+} from './cv/trackerAndHitEngine';
+import type { HitZone, NormalizedRect, TrackedTarget } from './cv/types';
 import { acquireNativeWebGpuDevice } from './cv/webgpuDevice';
-import { YoloWebGpuEngine } from './cv/yoloEngine';
+import { YoloWebGpuEngine, computeVisibleVideoCrop } from './cv/yoloEngine';
 import { TraceRecorder } from './debug/traceRecorder';
 import { MatchAuthority, getWeaponSpecByLoadout } from './game/matchAuthority';
 import {
   applyHitConfirmToHudState,
+  applyStateSyncToHudState,
   createInitialPvpHudState,
   type PvpHudSyncState,
 } from './game/pvpHudState';
 import {
   HIT_FLAG_ELIMINATED,
   HIT_FLAG_MATCH_OVER,
+  HIT_FLAG_RESYNC_CLOCK,
   HIT_ZONE_TO_ID,
   ID_TO_HIT_ZONE,
   PKT_TYPE_HIT_CONFIRM,
@@ -29,12 +37,16 @@ import {
   RES_MODE_MATCH_RESET,
   RES_MODE_REJECTED_ANTICHEAT,
   RES_MODE_REJECTED_COVER,
+  RES_MODE_REJECTED_SPAWN_SHIELD,
+  RES_MODE_REJECTED_VICTIM_DEAD,
   RES_MODE_RESPAWN_SYNC,
+  RES_MODE_RESYNC_REQUIRED,
   RES_MODE_RETROACTIVE,
   WEAPON_TO_ID,
   packOcclFlags,
   type HitConfirmPacket,
   type ShotEventPacket,
+  type StateSyncPacket,
 } from './net/binaryProtocol';
 import { WebRtcMeshTransport, type NetworkStatsSnapshot } from './net/webrtcTransport';
 import { Fake3DWeaponRig } from './render/fake3dWeaponRig';
@@ -42,9 +54,11 @@ import { ImuController } from './sensors/imuController';
 import { AmbientEdgeGlowController } from './ui/ambientEdgeGlow';
 import { HitFeedbackController } from './ui/hitFeedbackController';
 import { LobbyController } from './ui/lobbyController';
+import { XrayDebugOverlay } from './ui/xrayDebugOverlay';
 import { ZmifIdentityEngine, type ZmifAssignment } from './zmif/zmifEngine';
 
-type ReticleVisualState = 'neutral' | 'lock' | 'head' | 'cover';
+type ReticleVisualState = 'neutral' | 'lock' | 'head' | 'cover' | 'shield' | 'dead';
+type TacticalToastTone = 'neutral' | 'shield' | 'cover' | 'warn' | 'hype' | 'muted';
 
 const LOADOUT_SPECS: Record<LoadoutType, { maxAmmo: number; cooldownMs: number; damage: number }> = {
   rifle: { maxAmmo: 30, cooldownMs: 115, damage: 34 },
@@ -59,6 +73,9 @@ const ZONE_LABELS_IT: Record<HitZone, string> = {
   COVER_BLOCKED: 'COPERTURA',
   MISS: 'MANCATO',
 };
+
+const FULL_CROP: NormalizedRect = { x: 0, y: 0, w: 1, h: 1 };
+const ZERO_EMB_64 = new Int8Array(64);
 
 /**
  * Exact CSS `object-fit: cover` rectangle mapping so reticle UV hit-tests
@@ -83,6 +100,26 @@ export function computeCoverRect(
   };
 }
 
+/**
+ * Computes the screen-space rectangle corresponding to the active Visible-Viewport Crop (`cropUv`)
+ * processed by YOLO so reticle UV <-> CV mask UV stays pixel-exact even on cropped portrait streams.
+ */
+export function computeCvScreenRect(
+  viewW: number,
+  viewH: number,
+  srcW: number,
+  srcH: number,
+  cropUv: NormalizedRect,
+): { x: number; y: number; w: number; h: number } {
+  const vr = computeCoverRect(viewW, viewH, srcW, srcH);
+  return {
+    x: vr.x + cropUv.x * vr.w,
+    y: vr.y + cropUv.y * vr.h,
+    w: Math.max(1, cropUv.w * vr.w),
+    h: Math.max(1, cropUv.h * vr.h),
+  };
+}
+
 class ArFpsDuelApp {
   // Core viewport elements
   private appEl = document.getElementById('app') as HTMLElement;
@@ -91,6 +128,7 @@ class ArFpsDuelApp {
   private hudTopEl = document.getElementById('hud-top') as HTMLElement;
   private hudBottomEl = document.getElementById('hud-bottom') as HTMLElement;
   private reticleEl = document.getElementById('reticle') as HTMLElement;
+  private tacticalToastEl = document.getElementById('tactical-toast') as HTMLElement | null;
 
   // Distinct Dark Noir Incoming Damage layers (Zero-Reflow GPU opacity + transform)
   private dmgEdgeTopEl = document.getElementById('dmg-edge-top') as HTMLElement;
@@ -105,6 +143,7 @@ class ArFpsDuelApp {
   private hudOppSideEl = document.getElementById('hud-opp-side') as HTMLElement;
   private pvpMyNameEl = document.getElementById('pvp-my-name') as HTMLElement;
   private pvpOppNameEl = document.getElementById('pvp-opp-name') as HTMLElement;
+  private pvpScoreCoreEl = document.getElementById('pvp-score-core') as HTMLElement | null;
   private pvpMyScoreEl = document.getElementById('pvp-my-score') as HTMLElement;
   private pvpOppScoreEl = document.getElementById('pvp-opp-score') as HTMLElement;
   private pvpLinkDotEl = document.getElementById('pvp-link-dot') as HTMLElement;
@@ -115,7 +154,7 @@ class ArFpsDuelApp {
   private oppHpTrailEl = document.getElementById('opp-hp-trail') as HTMLElement;
   private oppHpTextEl = document.getElementById('pvp-opp-hp-text') as HTMLElement;
 
-  // Cinematic Wasted / Mission Passed / Defeat overlay
+  // Cinematic Wasted / Mission Passed / Defeat overlay + 3-cell stats strip
   private pvpStateOverlayEl = document.getElementById('pvp-state-overlay') as HTMLElement;
   private pvpStateKickerEl = document.getElementById('pvp-state-kicker') as HTMLElement;
   private pvpStateTitleEl = document.getElementById('pvp-state-title') as HTMLElement;
@@ -123,6 +162,10 @@ class ArFpsDuelApp {
   private pvpRespawnBarWrapEl = document.getElementById('pvp-respawn-bar-wrap') as HTMLElement;
   private pvpRespawnBarEl = document.getElementById('pvp-respawn-bar') as HTMLElement;
   private pvpStateDetailEl = document.getElementById('pvp-state-detail') as HTMLElement;
+  private pvpMatchStatsEl = document.getElementById('pvp-match-stats') as HTMLElement | null;
+  private statAccuracyEl = document.getElementById('stat-accuracy') as HTMLElement | null;
+  private statHeadshotsEl = document.getElementById('stat-headshots') as HTMLElement | null;
+  private statPingEl = document.getElementById('stat-ping') as HTMLElement | null;
   private pvpStateActionsEl = document.getElementById('pvp-state-actions') as HTMLElement;
   private btnPvpRematchEl = document.getElementById('btn-pvp-rematch') as HTMLButtonElement;
 
@@ -131,10 +174,11 @@ class ArFpsDuelApp {
   private ammoCountEl = document.getElementById('ammo-count') as HTMLElement;
   private ammoMaxEl = document.getElementById('ammo-max') as HTMLElement;
 
-  // Core CV, Fake 3D Pistol Rig, AAA Hit Feedback, Audio, IMU & WebRTC subsystems
+  // Core CV, Pistol Rig, AAA Hit Feedback, X-Ray Debug, Audio, IMU & WebRTC subsystems
   private weaponScene: Fake3DWeaponRig;
   private edgeGlow: AmbientEdgeGlowController;
   private hitFeedback: HitFeedbackController;
+  private xrayOverlay: XrayDebugOverlay;
   private yoloEngine = new YoloWebGpuEngine();
   private tracker = new EgoCompensatedTracker();
   private governor = new AdaptiveThermalGovernor();
@@ -151,6 +195,8 @@ class ArFpsDuelApp {
   private launchPromise: Promise<void> | null = null;
   private mediaStream: MediaStream | null = null;
   private targets: TrackedTarget[] = [];
+  private activeCropUv: NormalizedRect = { ...FULL_CROP };
+  private lastCvCaptureTsMs = 0;
 
   // Zero-duplicate camera frame tracking via requestVideoFrameCallback
   private videoFrameSeq = 0;
@@ -164,38 +210,54 @@ class ArFpsDuelApp {
   private lastShotMs = 0;
   private hitCount = 0;
   private blockedCount = 0;
+  private shotsFired = 0;
+  private headshotsCount = 0;
+  private currentKillStreak = 0;
+  private rttSumMs = 0;
+  private rttSamples = 0;
   private lastShotReason = '--';
   private recoilClearTimer = 0;
   private dmgVignetteTimer = 0;
+  private toastClearTimer = 0;
+  private lastHeadLockTickMs = 0;
   private lastReticleVisual: ReticleVisualState = 'neutral';
+  private visualQaPreviewMode: string | null = null;
 
-  // 1v1 PvP Synchronized State
+  // 1v1 PvP & Solo Practice Synchronized State
   private roomActive = false;
+  private soloPracticeMode = false;
   private localCallsign = 'ALPHA';
   private hudState: PvpHudSyncState = createInitialPvpHudState();
   private prevRenderedLocalHp = 100;
   private prevRenderedOppHp = 100;
   private respawnAtLocalMs = 0;
+  private oppRespawnEndLocalMs = 0;
+  private oppInvulnEndLocalMs = 0;
   private respawnDurationMs = 4000;
   private lastRespawnUiSec = -1;
+  private lastOppRespawnUiSec = -1;
   private peerCallsigns = new Map<number, string>();
   private zmifAssignments = new Map<number, ZmifAssignment>();
   private telemetrySeq = 1;
   private shotSeq = 1;
   private lastTelemetryTxMs = 0;
+  private lastStateSyncTxMs = 0;
+  private lastReidTxMs = 0;
   private lastNetStats: NetworkStatsSnapshot | null = null;
   private stepWinScratch = new Uint16Array(8);
   private reidHashZero = new Uint8Array(8);
 
-  // Reticle screen coordinates
+  // Reticle screen coordinates & X-Ray 5-tap sequence
   private reticleScreenX = window.innerWidth * 0.5;
   private reticleScreenY = window.innerHeight * 0.5;
+  private scoreTapTimestamps: number[] = [];
 
-  // Loop metrics (internal diagnostics only, zero HUD clutter)
+  // Loop metrics
   private lastFrameMs = 0;
   private lastCvDispatchMs = 0;
   private lastCvFinishMs = 0;
   private lastCvLatencyMs = 0;
+  private cvHzEma = 0;
   private fpsAccum = 0;
   private fpsFrames = 0;
   private fpsDisplay = 60;
@@ -207,6 +269,7 @@ class ArFpsDuelApp {
   private readonly isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
   private readonly forceWebGpuFlag = new URLSearchParams(window.location.search).get('gpu') === '1';
   private readonly qaSandboxMode = new URLSearchParams(window.location.search).get('qa') === '1';
+  private readonly debugUrlFlag = new URLSearchParams(window.location.search).get('debug') === '1';
   private qaShotCursor = 0;
   private safeMode = false;
   private loopRunning = false;
@@ -214,17 +277,19 @@ class ArFpsDuelApp {
 
   constructor() {
     this.initCrashWatchdog();
+    this.registerServiceWorker();
     this.configureVideoElement();
     this.weaponScene = new Fake3DWeaponRig(this.weaponStageEl);
     this.edgeGlow = new AmbientEdgeGlowController();
     this.hitFeedback = new HitFeedbackController();
+    this.xrayOverlay = new XrayDebugOverlay();
     this.weaponStageEl.classList.add('hidden');
     this.updateAmmoHud();
     this.transport = this.createTransport();
     this.lobby = new LobbyController({
       onCreateRoom: async (callsign) => {
+        this.soloPracticeMode = false;
         this.localCallsign = callsign;
-        // Kick off Camera + IMU + Audio SYNCHRONOUSLY inside user tap before any await!
         await this.startCoreFromGesture();
         try {
           await this.transport.createRoom(callsign, 2);
@@ -233,14 +298,18 @@ class ArFpsDuelApp {
         }
       },
       onJoinRoom: async (roomCode, callsign) => {
+        this.soloPracticeMode = false;
         this.localCallsign = callsign;
-        // Acquire camera + unlock LAN ICE candidates BEFORE joining room so WebRTC connects cleanly!
         await this.startCoreFromGesture();
         try {
           await this.transport.joinRoom(roomCode, callsign);
         } catch (err) {
           this.lobby.setStatus(`Errore: ${err instanceof Error ? err.message : String(err)}`);
         }
+      },
+      onStartSoloPractice: async (callsign) => {
+        this.localCallsign = callsign;
+        await this.enterSoloPracticeArena();
       },
       onEnterArena: () => {
         void this.startCoreFromGesture().then(() => this.enterArenaWhenReady());
@@ -249,7 +318,7 @@ class ArFpsDuelApp {
         this.leavePvpRoom();
       },
       onCloseLobby: () => {
-        if (this.roomActive) {
+        if (this.roomActive || this.soloPracticeMode) {
           this.setArenaVisible(true);
           void this.safePlayVideo();
         }
@@ -261,27 +330,62 @@ class ArFpsDuelApp {
     this.bindEvents();
     this.handleResize();
 
-    // Opt-in `?qa=1` sandbox mode for instant weapon/VFX/hit-feedback & overlay testing without webcam/2nd phone
+    if (this.debugUrlFlag) {
+      this.xrayOverlay.setEnabled(true);
+    }
+
     if (this.qaSandboxMode) {
       this.getDiagnosticsHandle().enterVisualQaArena();
       const preview = new URLSearchParams(window.location.search).get('preview');
+      if (this.debugUrlFlag) {
+        this.injectVisualQaDebugTarget();
+      }
       if (preview) {
         this.applyVisualQaPreview(preview);
       }
     } else {
-      // Start directly inside the 1v1 PvP Lobby (auto-promoting `?room=XXXX` invites!)
       const inviteRoom = this.lobby.getInviteRoomFromUrl();
       this.lobby.open(inviteRoom);
     }
   }
 
-  /**
-   * Full-session native-crash watchdog:
-   *  - Armed from core boot until clean `pagehide` or leaving the room (NEVER disarmed early after 3 frames!).
-   *  - Clean reloads/tabs fire `pagehide`; iOS JetSam / GPU process SIGKILL crashes do NOT.
-   *  - If a device ever crashes mid-arena, persists `shotto_safe_mode` in localStorage so the next load
-   *    stays 100% crash-free on lightweight WebGL2 + single-thread WASM.
-   */
+  private registerServiceWorker(): void {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    if (window.location.protocol !== 'https:' && window.location.hostname !== 'localhost') return;
+    window.addEventListener('load', () => {
+      void navigator.serviceWorker.register('/sw.js').catch(() => {
+        // Silent ignore when running under self-signed dev cert or restricted context
+      });
+    });
+  }
+
+  private resetCombatStats(): void {
+    this.hitCount = 0;
+    this.blockedCount = 0;
+    this.shotsFired = 0;
+    this.headshotsCount = 0;
+    this.currentKillStreak = 0;
+    this.rttSumMs = 0;
+    this.rttSamples = 0;
+    this.oppRespawnEndLocalMs = 0;
+    this.oppInvulnEndLocalMs = 0;
+    this.lastOppRespawnUiSec = -1;
+  }
+
+  private showTacticalToast(
+    text: string,
+    tone: TacticalToastTone = 'neutral',
+    durationMs = 850,
+  ): void {
+    if (!this.tacticalToastEl) return;
+    window.clearTimeout(this.toastClearTimer);
+    this.tacticalToastEl.className = `tactical-toast toast--${tone} is-visible`;
+    this.tacticalToastEl.textContent = text;
+    this.toastClearTimer = window.setTimeout(() => {
+      this.tacticalToastEl?.classList.remove('is-visible');
+    }, durationMs);
+  }
+
   private initCrashWatchdog(): void {
     try {
       const urlSafe = new URLSearchParams(window.location.search).get('safe') === '1';
@@ -297,7 +401,6 @@ class ArFpsDuelApp {
         this.safeMode = false;
         window.localStorage.removeItem('shotto_safe_mode');
       }
-      // Clean reloads / navigations fire pagehide; OS JetSam SIGKILL crashes do NOT!
       window.addEventListener('pagehide', () => this.markArenaActive(false));
     } catch {
       this.safeMode = false;
@@ -330,7 +433,6 @@ class ArFpsDuelApp {
       this.videoEl.disablePictureInPicture = true;
     }
 
-    // Auto-resume if mobile OS transiently pauses live camera track (prevents play triangle!)
     this.videoEl.addEventListener('pause', () => {
       if (
         this.mediaStream &&
@@ -342,8 +444,12 @@ class ArFpsDuelApp {
     });
   }
 
+  private isInPlayableSession(): boolean {
+    return this.roomActive || this.soloPracticeMode;
+  }
+
   private setArenaVisible(visible: boolean): void {
-    const show = visible && this.roomActive;
+    const show = visible && this.isInPlayableSession();
     this.weaponStageEl.classList.toggle('hidden', !show);
     this.hudTopEl.classList.toggle('hidden', !show);
     this.hudBottomEl.classList.toggle('hidden', !show);
@@ -352,16 +458,72 @@ class ArFpsDuelApp {
     if (!show) {
       this.dmgLowHpEl.classList.remove('active');
       this.hitFeedback.clear();
+      this.tacticalToastEl?.classList.remove('is-visible');
     } else {
       this.weaponScene.resize();
-      this.dmgLowHpEl.classList.toggle('active', this.hudState.localHp > 0 && this.hudState.localHp <= 30);
+      this.xrayOverlay.resize();
+      this.dmgLowHpEl.classList.toggle(
+        'active',
+        !this.soloPracticeMode && this.hudState.localHp > 0 && this.hudState.localHp <= 30,
+      );
     }
+  }
+
+  private async enterSoloPracticeArena(): Promise<void> {
+    this.visualQaPreviewMode = null;
+    this.transport.disconnect();
+    this.roomActive = false;
+    this.soloPracticeMode = true;
+    this.resetCombatStats();
+    this.hudState = createInitialPvpHudState();
+    this.prevRenderedLocalHp = 100;
+    this.prevRenderedOppHp = 100;
+    this.ammo = LOADOUT_SPECS[this.loadout].maxAmmo;
+    this.updateAmmoHud();
+    this.pvpMyNameEl.textContent = this.localCallsign;
+    this.pvpOppNameEl.textContent = 'SOLO AI';
+    this.pvpLinkDotEl.classList.remove('is-offline');
+    this.pvpLinkDotEl.classList.add('is-live');
+    this.pvpStateOverlayEl.classList.add('hidden');
+    this.updatePvpScoreAndHpHud(true);
+
+    await this.startCoreFromGesture();
+    if (!this.soloPracticeMode) return;
+
+    if (!this.onnxInitialized) {
+      this.lobby.setStatus('Caricamento AI YOLO26n-seg per allenamento...');
+      await Promise.race([
+        this.ensureOnnxInitialized(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 12000)),
+      ]);
+    }
+    if (!this.soloPracticeMode) return;
+
+    this.lobby.close();
+    this.markArenaActive(true);
+    this.setArenaVisible(true);
+    this.reticleEl.classList.toggle('reticle--warming', !this.onnxInitialized);
+    this.showTacticalToast('ARENA ALLENAMENTO SOLO', 'shield', 1400);
+    void this.safePlayVideo();
+  }
+
+  private leaveSoloPractice(): void {
+    this.visualQaPreviewMode = null;
+    this.soloPracticeMode = false;
+    this.markArenaActive(false);
+    this.setArenaVisible(false);
+    this.pvpLinkDotEl.classList.remove('is-live', 'is-offline');
+    this.lobby.showEntryPanel();
+    this.lobby.setStatus('');
   }
 
   private createTransport(): WebRtcMeshTransport {
     return new WebRtcMeshTransport({
       onRoomJoined: ({ roomCode, localPeerId, role, peers }) => {
+        this.visualQaPreviewMode = null;
+        this.soloPracticeMode = false;
         this.roomActive = true;
+        this.resetCombatStats();
         this.hudState = createInitialPvpHudState();
         this.prevRenderedLocalHp = 100;
         this.prevRenderedOppHp = 100;
@@ -371,6 +533,7 @@ class ArFpsDuelApp {
         this.peerCallsigns.clear();
         this.pvpStateOverlayEl.classList.add('hidden');
         this.pvpStateOverlayEl.classList.remove('state-victory', 'state-defeat');
+        this.pvpMatchStatsEl?.classList.add('hidden');
 
         const now = performance.now();
         this.matchAuthority = new MatchAuthority();
@@ -401,7 +564,7 @@ class ArFpsDuelApp {
         this.zmif.registerPeer(peer.peerId, peer.callsign);
         this.matchAuthority.registerPlayer(peer.peerId, peer.callsign, performance.now());
         this.pvpOppNameEl.textContent = peer.callsign;
-        this.hudState = { ...this.hudState, oppHp: 100, oppAlive: true };
+        this.hudState = { ...this.hudState, oppHp: 100, oppAlive: true, oppRespawnLeftMs: 0, oppInvulnLeftMs: 0 };
         this.updatePvpScoreAndHpHud(true);
         this.lobby.updateRoster(this.localCallsign, peer.callsign, false);
         this.lobby.setStatus(`${peer.callsign} entrato! Apertura duello WebRTC P2P...`);
@@ -409,10 +572,10 @@ class ArFpsDuelApp {
 
       onPeerConnected: (peerId) => {
         const name = this.peerCallsigns.get(peerId) ?? `P${peerId}`;
-        // Defensively guarantee peer registration in Z-MIF & MatchAuthority regardless of signaling order
         this.zmif.registerPeer(peerId, name);
         if (this.transport.isHost()) {
           this.matchAuthority.registerPlayer(peerId, name, performance.now());
+          this.broadcastHostStateSyncNow(performance.now());
         }
         this.pvpOppNameEl.textContent = name;
         this.pvpLinkDotEl.classList.remove('is-offline');
@@ -429,8 +592,14 @@ class ArFpsDuelApp {
             void this.enterArenaWhenReady();
           }, 260);
         } else {
+          this.showTacticalToast('CONNESSIONE RIPRISTINATA', 'shield', 1100);
           void this.enterArenaWhenReady();
         }
+      },
+
+      onPeerReconnecting: () => {
+        this.pvpLinkDotEl.classList.remove('is-live');
+        this.showTacticalToast('RICONNESSIONE P2P...', 'warn', 2400);
       },
 
       onPeerDisconnected: (peerId) => {
@@ -438,6 +607,7 @@ class ArFpsDuelApp {
         this.pvpLinkDotEl.classList.remove('is-live');
         this.pvpLinkDotEl.classList.add('is-offline');
         this.lastShotReason = `${name} disconnesso`;
+        this.showTacticalToast('RICONNESSIONE P2P...', 'warn', 2200);
       },
 
       onPeerLeft: (peerId) => {
@@ -446,7 +616,7 @@ class ArFpsDuelApp {
         this.peerCallsigns.delete(peerId);
         this.pvpOppNameEl.textContent = 'ATTESA';
         this.pvpLinkDotEl.classList.remove('is-live', 'is-offline');
-        this.hudState = { ...this.hudState, oppHp: 100, oppAlive: true };
+        this.hudState = { ...this.hudState, oppHp: 100, oppAlive: true, oppRespawnLeftMs: 0, oppInvulnLeftMs: 0 };
         this.updatePvpScoreAndHpHud(true);
         this.lobby.updateRoster(this.localCallsign, null, false);
       },
@@ -454,8 +624,11 @@ class ArFpsDuelApp {
       onTelemetry: (pkt) => {
         const localNow = performance.now();
         this.zmif.ingestPeerTelemetry(pkt, localNow);
+        if ((pkt.postureFlags & POSTURE_FLAG_FIRING) !== 0 && pkt.peerId !== this.transport.getLocalPeerId()) {
+          // Opponent fired -> immediately clear client-side spawn shield prediction!
+          this.oppInvulnEndLocalMs = 0;
+        }
         if (this.transport.isHost()) {
-          // Guard against unsynced Guest timestamps during the first few milliseconds before ClockSync locks
           const safeTs = Math.abs(localNow - pkt.tsMs) <= 600 ? pkt.tsMs : localNow;
           this.matchAuthority.recordPlayerTelemetry(
             pkt.peerId,
@@ -469,24 +642,39 @@ class ArFpsDuelApp {
 
       onShotEvent: (pkt) => {
         const localNow = performance.now();
-        // Channel 3 Z-MIF action sync boost on every receiver
         this.zmif.recordPeerShotAction(pkt.shooterId, pkt.shotSeq, localNow);
 
-        // Authoritative Host validates incoming Guest shots via Lag-Rewind & Anti-Cheat
-        if (this.transport.isHost() && pkt.cand1Id > 0) {
-          const outcome = this.matchAuthority.processShotEvent(pkt, localNow);
-          if (outcome.duplicate || !outcome.confirmPacket) return;
+        // Shoot-to-Break on receiver: opponent firing immediately drops their spawn shield visually!
+        if (pkt.shooterId !== this.transport.getLocalPeerId()) {
+          this.oppInvulnEndLocalMs = 0;
+        }
 
-          this.transport.sendHitConfirm(outcome.confirmPacket);
-          this.handleHitConfirmPacket({
-            type: PKT_TYPE_HIT_CONFIRM,
-            ...outcome.confirmPacket,
-          });
+        if (this.transport.isHost()) {
+          // Shoot-to-Break on Host even if Guest missed or hit cover!
+          this.matchAuthority.breakSpawnProtection(pkt.shooterId);
+
+          if (pkt.cand1Id > 0) {
+            const outcome = this.matchAuthority.processShotEvent(pkt, localNow);
+            if (outcome.duplicate || !outcome.confirmPacket) return;
+
+            this.transport.sendHitConfirm(outcome.confirmPacket);
+            this.handleHitConfirmPacket({
+              type: PKT_TYPE_HIT_CONFIRM,
+              ...outcome.confirmPacket,
+            });
+            if ((outcome.confirmPacket.matchFlags & (HIT_FLAG_ELIMINATED | HIT_FLAG_MATCH_OVER)) !== 0) {
+              this.broadcastHostStateSyncNow(localNow);
+            }
+          }
         }
       },
 
       onHitConfirm: (pkt) => {
         this.handleHitConfirmPacket(pkt);
+      },
+
+      onStateSync: (pkt) => {
+        this.handleStateSyncPacket(pkt);
       },
 
       onReIdSignature: (pkt) => {
@@ -495,6 +683,10 @@ class ArFpsDuelApp {
 
       onStats: (stats) => {
         this.lastNetStats = stats;
+        if (stats.rttMs > 0 && stats.rttMs < 2000) {
+          this.rttSumMs += stats.rttMs;
+          this.rttSamples++;
+        }
         if (stats.connectedPeers > 0) {
           this.pvpLinkDotEl.classList.remove('is-offline');
           this.pvpLinkDotEl.classList.add('is-live');
@@ -509,6 +701,70 @@ class ArFpsDuelApp {
     });
   }
 
+  private broadcastHostStateSyncNow(nowMs: number): void {
+    if (!this.roomActive || !this.transport.isHost()) return;
+    const syncPkt = this.matchAuthority.buildStateSyncPacket(this.transport.getLocalPeerId(), nowMs);
+    if (syncPkt) {
+      this.transport.broadcastStateSync(syncPkt, true);
+      this.lastStateSyncTxMs = nowMs;
+    }
+  }
+
+  private handleStateSyncPacket(pkt: StateSyncPacket): void {
+    if (!this.roomActive) return;
+    const now = performance.now();
+    const localId = this.transport.getLocalPeerId();
+
+    // Proactive drift detection: if Guest clock drifted > 280 ms from Host heartbeat, trigger 4-ping resync!
+    if (!this.transport.isHost() && this.transport.getClockSync().isSynced()) {
+      const estHostNow = this.transport.getSyncedNowMs();
+      if (Math.abs(estHostNow - pkt.serverTs) > 280) {
+        this.transport.triggerClockResyncBurst();
+      }
+    }
+
+    const prevLocalAlive = this.hudState.localAlive;
+    const prevOppAlive = this.hudState.oppAlive;
+    const prevMatchOver = this.hudState.matchOver;
+
+    this.hudState = applyStateSyncToHudState(this.hudState, pkt, localId);
+
+    this.oppRespawnEndLocalMs =
+      !this.hudState.oppAlive && this.hudState.oppRespawnLeftMs > 0
+        ? now + this.hudState.oppRespawnLeftMs
+        : 0;
+    this.oppInvulnEndLocalMs =
+      this.hudState.oppAlive && this.hudState.oppInvulnLeftMs > 0
+        ? now + this.hudState.oppInvulnLeftMs
+        : 0;
+
+    if (!this.hudState.localAlive && this.hudState.localRespawnLeftMs > 0) {
+      this.respawnAtLocalMs = now + this.hudState.localRespawnLeftMs;
+    } else if (this.hudState.localAlive) {
+      this.respawnAtLocalMs = 0;
+    }
+
+    // Recover cleanly if a respawn packet was ever missed!
+    if (!prevLocalAlive && this.hudState.localAlive && !this.hudState.matchOver) {
+      this.ammo = getWeaponSpecByLoadout(this.loadout).maxAmmo;
+      this.updateAmmoHud();
+      this.pvpStateOverlayEl.classList.add('hidden');
+      this.dmgLowHpEl.classList.remove('active');
+      this.audio.playRespawnReady();
+    }
+
+    if (!prevOppAlive && this.hudState.oppAlive) {
+      const oppId = localId === pkt.hostPeerId ? pkt.guestPeerId : pkt.hostPeerId;
+      if (oppId > 0) this.zmif.notifyPeerRespawned(oppId);
+    }
+
+    if (!prevMatchOver && this.hudState.matchOver) {
+      this.showMatchOverOverlay(pkt.winnerPeerId === localId);
+    }
+
+    this.updatePvpScoreAndHpHud();
+  }
+
   private detectIosNonSafariWarning(): void {
     const ua = navigator.userAgent;
     const isIos = /iPhone|iPad|iPod/i.test(ua);
@@ -518,10 +774,6 @@ class ArFpsDuelApp {
     }
   }
 
-  /**
-   * Prevents iOS Safari & Android Chrome double-tap-to-zoom, pinch-to-zoom, and Ctrl+wheel zoom
-   * even during rapid-fire tapping on `#btn-fire` or the game viewport.
-   */
   private installViewportZoomLock(): void {
     const blockGesture = (e: Event) => {
       e.preventDefault();
@@ -554,7 +806,7 @@ class ArFpsDuelApp {
         }
 
         const isFireOrCanvas =
-          Boolean(target?.closest('#btn-fire')) || !target?.closest('button, input, label');
+          Boolean(target?.closest('#btn-fire')) || !target?.closest('button, input, label, #pvp-score-core');
         const isRapidSameTarget = now - lastTouchEndMs <= 420 && target === lastTouchTarget;
 
         if (isFireOrCanvas || isRapidSameTarget) {
@@ -610,16 +862,36 @@ class ArFpsDuelApp {
     // Discrete top micro button: Lobby / Exit
     document.getElementById('btn-exit-lobby')?.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.setArenaVisible(false);
-      this.lobby.open();
+      if (this.soloPracticeMode) {
+        this.leaveSoloPractice();
+        this.lobby.open();
+      } else {
+        this.setArenaVisible(false);
+        this.lobby.open();
+      }
+    });
+
+    // 5 rapid taps on the center scoreboard toggles the opt-in X-Ray Field Diagnostic HUD
+    this.pvpScoreCoreEl?.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      const now = performance.now();
+      this.scoreTapTimestamps.push(now);
+      this.scoreTapTimestamps = this.scoreTapTimestamps.filter((t) => now - t <= 2200);
+      if (this.scoreTapTimestamps.length >= 5) {
+        this.scoreTapTimestamps = [];
+        const on = this.xrayOverlay.toggle();
+        this.showTacticalToast(on ? 'X-RAY DEBUG ATTIVO' : 'X-RAY DEBUG SPENTO', 'shield', 1000);
+      }
     });
 
     // Match-over Rematch & Return to Lobby buttons
     this.btnPvpRematchEl?.addEventListener('click', () => {
       if (!this.transport.isHost()) return;
-      const resetPkt = this.matchAuthority.resetMatch(performance.now());
+      const now = performance.now();
+      const resetPkt = this.matchAuthority.resetMatch(now);
       this.transport.sendHitConfirm(resetPkt);
       this.handleHitConfirmPacket({ type: PKT_TYPE_HIT_CONFIRM, ...resetPkt });
+      this.broadcastHostStateSyncNow(now);
     });
 
     document.getElementById('btn-pvp-exit')?.addEventListener('click', () => {
@@ -646,7 +918,7 @@ class ArFpsDuelApp {
 
     // Tap-to-fire on open viewport
     this.appEl.addEventListener('pointerdown', (e) => {
-      if (!this.started || !this.roomActive || this.lobby.isOpen()) return;
+      if (!this.started || !this.isInPlayableSession() || this.lobby.isOpen()) return;
       const target = e.target as HTMLElement;
       if (target.closest('button, input, label, .hud-top, .hud-bottom, .lobby-overlay, .pvp-state-overlay')) {
         return;
@@ -654,20 +926,24 @@ class ArFpsDuelApp {
       this.fireShot();
     });
 
-    // Auto-resume rear camera if iOS Safari returns from background
+    // Auto-resume rear camera + trigger instant ClockSync resync burst on mobile OS return from background!
     document.addEventListener('visibilitychange', () => {
-      if (
-        document.visibilityState === 'visible' &&
-        this.started &&
-        (!this.mediaStream || this.mediaStream.getVideoTracks().every((t) => t.readyState !== 'live'))
-      ) {
-        void this.startCameraStream();
+      if (document.visibilityState === 'visible') {
+        if (this.roomActive && !this.transport.isHost()) {
+          this.transport.triggerClockResyncBurst();
+        }
+        if (
+          this.started &&
+          (!this.mediaStream || this.mediaStream.getVideoTracks().every((t) => t.readyState !== 'live'))
+        ) {
+          void this.startCameraStream();
+        }
       }
     });
 
-    // Desktop keyboard controls (rifle-only)
+    // Desktop keyboard controls
     window.addEventListener('keydown', (e) => {
-      if (!this.started || !this.roomActive || this.lobby.isOpen()) return;
+      if (!this.started || !this.isInPlayableSession() || this.lobby.isOpen()) return;
       if (document.activeElement?.tagName === 'INPUT') return;
       if (e.code === 'Space') {
         e.preventDefault();
@@ -699,6 +975,8 @@ class ArFpsDuelApp {
     this.zmifAssignments.clear();
     this.peerCallsigns.clear();
     this.roomActive = false;
+    this.soloPracticeMode = false;
+    this.resetCombatStats();
     this.hudState = createInitialPvpHudState();
     this.prevRenderedLocalHp = 100;
     this.prevRenderedOppHp = 100;
@@ -708,6 +986,7 @@ class ArFpsDuelApp {
     this.setArenaVisible(false);
     this.pvpStateOverlayEl.classList.add('hidden');
     this.pvpStateOverlayEl.classList.remove('state-victory', 'state-defeat');
+    this.pvpMatchStatsEl?.classList.add('hidden');
     this.pvpLinkDotEl.classList.remove('is-live', 'is-offline');
     this.dmgLowHpEl.classList.remove('active');
     this.updatePvpScoreAndHpHud(true);
@@ -718,6 +997,7 @@ class ArFpsDuelApp {
     const w = window.innerWidth;
     const h = window.innerHeight;
     this.weaponScene.resize();
+    this.xrayOverlay.resize();
     this.reticleScreenX = w * 0.5;
     this.reticleScreenY = h * 0.5;
     this.reticleEl.style.left = `${this.reticleScreenX}px`;
@@ -732,9 +1012,6 @@ class ArFpsDuelApp {
     }
     if (!this.roomActive) return;
 
-    // Wait briefly inside Lobby for YOLO26n-seg to finish compiling BEFORE starting 3D rendering:
-    //  1) Prevents concurrent Three.js + ONNX GPUDevice shader compilation spikes on iOS Safari!
-    //  2) Ensures Friends/Guests enter the arena with edge glow & hit detection ready on Frame 1!
     if (!this.onnxInitialized) {
       this.lobby.setStatus('Preparazione arena...');
       await Promise.race([
@@ -751,13 +1028,6 @@ class ArFpsDuelApp {
     void this.safePlayVideo();
   }
 
-  /**
-   * Gesture-first non-blocking boot:
-   *  1. Calls Audio unlock, Camera getUserMedia, and IMU requestPermission SYNCHRONOUSLY inside user tap
-   *     (eliminates iOS/Android play triangle overlay, late camera prompts, and mDNS-only ICE stalls!).
-   *  2. Starts the 60 Hz render loop in ~200-400 ms WITHOUT waiting for the 11 MB ONNX download.
-   *  3. Loads YOLO26n-seg silently in the background once camera & WebGPU are already live.
-   */
   private startCoreFromGesture(): Promise<void> {
     this.audio.unlock();
     this.configureVideoElement();
@@ -775,7 +1045,6 @@ class ArFpsDuelApp {
 
     if (this.launchPromise) return this.launchPromise;
 
-    // Trigger ALL user-gesture-gated APIs synchronously BEFORE the first `await`!
     this.markArenaActive(true);
     const camPromise = this.startCameraStream();
     const imuPromise = this.imu.requestPermissionsAndStart().catch(() => ({
@@ -812,7 +1081,6 @@ class ArFpsDuelApp {
           requestAnimationFrame((t) => this.loop(t));
         }
 
-        // Load YOLO26n-seg non-blocking in background so camera & WebRTC duel start instantly!
         void this.ensureOnnxInitialized();
       } catch (err) {
         this.launchPromise = null;
@@ -847,7 +1115,6 @@ class ArFpsDuelApp {
         }
       } catch (err) {
         this.lastShotReason = `ONNX ERR: ${err instanceof Error ? err.message : String(err)}`;
-        // Auto-retry up to 3 times if personal hotspot transiently dropped model fetch!
         if (this.onnxRetryCount < 3) {
           this.onnxRetryCount++;
           window.setTimeout(() => {
@@ -883,7 +1150,6 @@ class ArFpsDuelApp {
       await this.videoEl.play();
       return true;
     } catch {
-      // If mobile OS Low Power Mode temporarily deferred autoplay, resume silently on next touch
       if (!this.videoResumeArmed) {
         this.videoResumeArmed = true;
         const resumeOnce = () => {
@@ -914,16 +1180,25 @@ class ArFpsDuelApp {
     this.stopCameraStream();
     if (!navigator.mediaDevices?.getUserMedia) return false;
 
+    const isPortraitViewport = window.innerHeight > window.innerWidth;
     let stream: MediaStream | null = null;
     try {
-      // On mobile phones, 854x480@30fps exceeds YOLO's 640px input while minimizing CoreMedia & GPU decode load!
+      // Portrait-friendly constraints on smartphones prevent wasting 69% of YOLO pixels on off-screen sides!
       const videoConstraints: MediaTrackConstraints = this.isMobile
-        ? {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 854, max: 960 },
-            height: { ideal: 480, max: 540 },
-            frameRate: { ideal: 30, max: 30 },
-          }
+        ? isPortraitViewport
+          ? {
+              facingMode: { ideal: 'environment' },
+              aspectRatio: { ideal: window.innerHeight / Math.max(1, window.innerWidth) },
+              width: { ideal: 720, max: 1080 },
+              height: { ideal: 960, max: 1280 },
+              frameRate: { ideal: 30, max: 30 },
+            }
+          : {
+              facingMode: { ideal: 'environment' },
+              width: { ideal: 854, max: 960 },
+              height: { ideal: 480, max: 540 },
+              frameRate: { ideal: 30, max: 30 },
+            }
         : {
             facingMode: { ideal: 'environment' },
             width: { ideal: 1280 },
@@ -955,7 +1230,6 @@ class ArFpsDuelApp {
     this.videoEl.srcObject = stream;
     this.videoEl.classList.remove('hidden');
     this.startVideoFrameTracking();
-    // Separate play() handling so an autoplay hiccup NEVER leaks the stream or re-prompts camera!
     await this.safePlayVideo();
     return true;
   }
@@ -997,17 +1271,32 @@ class ArFpsDuelApp {
     }, 920);
   }
 
-  private getCurrentVideoRect(): { x: number; y: number; w: number; h: number; srcW: number; srcH: number } {
-    const srcW = this.videoEl.videoWidth || 1280;
-    const srcH = this.videoEl.videoHeight || 720;
-    const rect = computeCoverRect(window.innerWidth, window.innerHeight, srcW, srcH);
-    return { ...rect, srcW, srcH };
+  private getCurrentCvRect(): {
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    srcW: number;
+    srcH: number;
+    cvAspect: number;
+  } {
+    const rawW = this.videoEl.videoWidth || (window.innerHeight > window.innerWidth ? 720 : 1280);
+    const rawH = this.videoEl.videoHeight || (window.innerHeight > window.innerWidth ? 1280 : 720);
+    const rect = computeCvScreenRect(window.innerWidth, window.innerHeight, rawW, rawH, this.activeCropUv);
+    const cropSrcW = Math.max(32, Math.round(rawW * this.activeCropUv.w));
+    const cropSrcH = Math.max(32, Math.round(rawH * this.activeCropUv.h));
+    return {
+      ...rect,
+      srcW: cropSrcW,
+      srcH: cropSrcH,
+      cvAspect: rect.w / Math.max(1, rect.h),
+    };
   }
 
-  private getReticleVideoUV(): [number, number] {
-    const vr = this.getCurrentVideoRect();
-    const u = (this.reticleScreenX - vr.x) / Math.max(1, vr.w);
-    const v = (this.reticleScreenY - vr.y) / Math.max(1, vr.h);
+  private getReticleCvUV(): [number, number] {
+    const cr = this.getCurrentCvRect();
+    const u = (this.reticleScreenX - cr.x) / Math.max(1, cr.w);
+    const v = (this.reticleScreenY - cr.y) / Math.max(1, cr.h);
     return [Math.max(0, Math.min(1, u)), Math.max(0, Math.min(1, v))];
   }
 
@@ -1018,7 +1307,9 @@ class ArFpsDuelApp {
   }
 
   private fireShot(): void {
-    if (!this.roomActive || !this.hudState.localAlive || this.hudState.matchOver) return;
+    if (!this.isInPlayableSession() || (!this.soloPracticeMode && (!this.hudState.localAlive || this.hudState.matchOver))) {
+      return;
+    }
 
     const now = performance.now();
     const spec = LOADOUT_SPECS[this.loadout];
@@ -1034,11 +1325,12 @@ class ArFpsDuelApp {
     }
 
     this.lastShotMs = now;
-    const reticleUV = this.getReticleVideoUV();
-    const vr = this.getCurrentVideoRect();
+    this.shotsFired++;
+    const reticleUV = this.getReticleCvUV();
+    const cr = this.getCurrentCvRect();
     const imuSample = this.imu.getSample();
 
-    // Opt-in `?qa=1` sandbox preview: cycles White Normal Hit (28), Red Headshot (56), White Limb (17), KO Headshot, Cover
+    // Opt-in `?qa=1` sandbox preview
     if (this.qaSandboxMode) {
       const qaCycle: ReadonlyArray<readonly [HitZone, number, boolean]> = [
         ['TORSO', 28, false],
@@ -1056,8 +1348,10 @@ class ArFpsDuelApp {
       this.edgeGlow.triggerShotPulse(zone, false);
       if (zone === 'COVER_BLOCKED') {
         this.hitFeedback.triggerCoverBlocked();
+        this.showTacticalToast('COPERTURA', 'cover');
       } else {
         this.hitFeedback.triggerHit({ damage: dmg, zone, isElim });
+        if (zone === 'HEAD') this.showTacticalToast('TESTA!', 'hype', 650);
       }
       if (this.ammo === 0) this.triggerReload();
       return;
@@ -1067,10 +1361,12 @@ class ArFpsDuelApp {
       reticleUV,
       targets: this.targets,
       nowMs: now,
-      aspect: vr.srcW / Math.max(1, vr.srcH),
+      aspect: cr.cvAspect,
       imu: imuSample,
-      frameWidthPx: vr.srcW,
+      frameWidthPx: cr.w,
+      frameHeightPx: cr.h,
       baseDamage: spec.damage,
+      getGyroDelta: (fromTs, toTs) => this.imu.integrateGyroBetween(fromTs, toTs),
     });
 
     this.weaponScene.triggerFire(evalRes.hitZone, this.getReticleNdc());
@@ -1078,18 +1374,33 @@ class ArFpsDuelApp {
     this.traceRecorder.recordShot(this.loadout, evalRes);
     this.triggerReticleRecoil();
 
-    // Waiting in room before opponent connects -> local tactile + edge-glow + damage popup test feedback
-    if (this.transport.getConnectedPeerIds().length === 0) {
+    // Solo Practice OR waiting in room before opponent connects -> local live CV practice feedback!
+    if (this.soloPracticeMode || this.transport.getConnectedPeerIds().length === 0) {
       this.audio.playHitFeedback(evalRes.hitZone, false);
       this.edgeGlow.triggerShotPulse(evalRes.hitZone, false);
       if (evalRes.hit) {
+        this.hitCount++;
+        if (evalRes.hitZone === 'HEAD') {
+          this.headshotsCount++;
+          this.showTacticalToast('TESTA!', 'hype', 650);
+        }
         this.hitFeedback.triggerHit({
           damage: evalRes.damage,
           zone: evalRes.hitZone,
           isElim: false,
         });
+        if (this.soloPracticeMode) {
+          this.hudState = {
+            ...this.hudState,
+            myScore: this.hitCount,
+            oppHp: Math.max(0, this.hudState.oppHp - evalRes.damage) || 100,
+          };
+          this.updatePvpScoreAndHpHud();
+        }
       } else if (evalRes.hitZone === 'COVER_BLOCKED') {
+        this.blockedCount++;
         this.hitFeedback.triggerCoverBlocked();
+        this.showTacticalToast('COPERTURA', 'cover');
       }
       this.lastShotReason = evalRes.reason;
       if (this.loadout !== 'hands' && this.ammo === 0) this.triggerReload();
@@ -1103,12 +1414,18 @@ class ArFpsDuelApp {
     const weaponId = WEAPON_TO_ID[this.loadout];
     const yawRateDeg = (imuSample.wy * 180) / Math.PI;
 
-    // 1. Cover blocked (furniture/wall occlusion) -> never damages opponent
+    // Shoot-to-Break on Host for own local shots even if MISS/COVER
+    if (this.transport.isHost()) {
+      this.matchAuthority.breakSpawnProtection(this.transport.getLocalPeerId());
+    }
+
+    // 1. Cover blocked (true physical cover occlusion) -> clear amber feedback, never damages opponent
     if (evalRes.hitZone === 'COVER_BLOCKED') {
       this.blockedCount++;
       this.audio.playHitFeedback('COVER_BLOCKED');
       this.edgeGlow.triggerShotPulse('COVER_BLOCKED', false);
       this.hitFeedback.triggerCoverBlocked();
+      this.showTacticalToast('COPERTURA', 'cover');
       this.lastShotReason = evalRes.reason;
 
       this.transport.sendShotEventDual(
@@ -1138,7 +1455,7 @@ class ArFpsDuelApp {
       return;
     }
 
-    // 2. Hit person silhouette -> run Z-MIF Zero-Calibration Identity Attribution
+    // 2. Hit person silhouette -> check opponent state first for crystal-clear tactical feedback!
     if (evalRes.hit && evalRes.targetTrackId !== null) {
       const target = this.targets.find((t) => t.trackId === evalRes.targetTrackId);
       if (target) {
@@ -1157,6 +1474,7 @@ class ArFpsDuelApp {
         if (idEval.decision === 'BYSTANDER_REJECTED') {
           this.audio.playBystanderBlocked();
           this.edgeGlow.triggerShotPulse('MISS', true);
+          this.showTacticalToast('PASSANTE', 'muted');
           this.lastShotReason = idEval.reason;
           if (this.loadout !== 'hands' && this.ammo === 0) this.triggerReload();
           return;
@@ -1164,12 +1482,26 @@ class ArFpsDuelApp {
 
         if (idEval.decision === 'RETROACTIVE_PENDING') {
           this.edgeGlow.triggerShotPulse('MISS', false, 120);
+          this.showTacticalToast('VERIFICA COLPO...', 'muted', 650);
           this.lastShotReason = idEval.reason;
           if (this.loadout !== 'hands' && this.ammo === 0) this.triggerReload();
           return;
         }
 
         if (idEval.decision === 'IMMEDIATE_LOCK' && idEval.victimPeerId !== null) {
+          // If we already know opponent is dead in respawn, tell user cleanly without mysterious silence
+          if (!this.hudState.oppAlive) {
+            this.showTacticalToast('AVVERSARIO IN RESPAWN', 'muted');
+            this.lastShotReason = 'Avversario in respawn';
+          } else if (this.oppInvulnEndLocalMs > now) {
+            this.audio.playShieldDeflect();
+            this.showTacticalToast('SCUDO SPAWN', 'shield');
+            this.lastShotReason = 'Scudo spawn attivo';
+          } else if (!this.transport.isHost()) {
+            // Sub-16ms Optimistic Micro-Prediction on Guest (upgraded on Host PKT_HIT_CONFIRM in ~15-40ms!)
+            this.hitFeedback.triggerOptimisticHit(evalRes.hitZone);
+          }
+
           const shotPkt = this.buildShotPacket({
             shotSeq: seq,
             clientShotTs: syncedShotTs,
@@ -1185,6 +1517,7 @@ class ArFpsDuelApp {
             estDistCm: Math.round(target.estDistanceM * 100),
             maskCovX1000: Math.round(target.maskCoverageRatio * 1000),
             shooterYawRateDegPerSec: yawRateDeg,
+            reidHash8: lab6ToReidHash8(target.clothingLab6),
             occlFlags: packOcclFlags({
               isPartiallyOccluded: target.isPartiallyOccluded,
               phoneUp: target.phoneUpScore >= 0.6,
@@ -1200,7 +1533,7 @@ class ArFpsDuelApp {
       }
     }
 
-    // 3. Open-space MISS -> subtle midnight-blue perimeter pulse + action sync packet
+    // 3. Open-space MISS -> clean subtle pulse + action sync packet
     this.edgeGlow.triggerShotPulse('MISS', false);
     this.lastShotReason = evalRes.reason;
     this.transport.sendShotEventDual(
@@ -1243,6 +1576,7 @@ class ArFpsDuelApp {
     estDistCm: number;
     maskCovX1000: number;
     shooterYawRateDegPerSec: number;
+    reidHash8?: Uint8Array;
     occlFlags: number;
   }): Omit<ShotEventPacket, 'type'> {
     const frameHash = ((params.clientShotTs ^ (params.shotSeq * 2654435761)) >>> 0) || 1;
@@ -1261,7 +1595,7 @@ class ArFpsDuelApp {
       aimPitchDeg: params.aimPitchDeg,
       estDistCm: params.estDistCm,
       maskCovX1000: params.maskCovX1000,
-      reidHash8: this.reidHashZero,
+      reidHash8: params.reidHash8 ?? this.reidHashZero,
       frameHash,
       shooterYawRateDegPerSec: params.shooterYawRateDegPerSec,
       depthConfX1000: 850,
@@ -1273,9 +1607,10 @@ class ArFpsDuelApp {
     this.transport.sendShotEventDual(shotPkt);
 
     if (this.transport.isHost()) {
+      const now = performance.now();
       const outcome = this.matchAuthority.processShotEvent(
         { type: PKT_TYPE_SHOT_EVENT, ...shotPkt },
-        performance.now(),
+        now,
       );
       if (!outcome.duplicate && outcome.confirmPacket) {
         this.transport.sendHitConfirm(outcome.confirmPacket);
@@ -1283,20 +1618,33 @@ class ArFpsDuelApp {
           type: PKT_TYPE_HIT_CONFIRM,
           ...outcome.confirmPacket,
         });
+        if ((outcome.confirmPacket.matchFlags & (HIT_FLAG_ELIMINATED | HIT_FLAG_MATCH_OVER)) !== 0) {
+          this.broadcastHostStateSyncNow(now);
+        }
       }
     }
   }
 
   private handleHitConfirmPacket(pkt: HitConfirmPacket): void {
     const localId = this.transport.getLocalPeerId();
+    const now = performance.now();
+
+    // Immediate ClockSync resync trigger if Host detected mobile OS clock drift!
+    if ((pkt.matchFlags & HIT_FLAG_RESYNC_CLOCK) !== 0 || pkt.resMode === RES_MODE_RESYNC_REQUIRED) {
+      if (!this.transport.isHost()) {
+        this.transport.triggerClockResyncBurst();
+      }
+    }
 
     if (pkt.resMode === RES_MODE_MATCH_RESET) {
+      this.resetCombatStats();
       this.hudState = applyHitConfirmToHudState(this.hudState, pkt, localId);
       this.respawnAtLocalMs = 0;
       this.ammo = getWeaponSpecByLoadout(this.loadout).maxAmmo;
       this.updateAmmoHud();
       this.pvpStateOverlayEl.classList.add('hidden');
       this.pvpStateOverlayEl.classList.remove('state-victory', 'state-defeat');
+      this.pvpMatchStatsEl?.classList.add('hidden');
       this.dmgLowHpEl.classList.remove('active');
       this.updatePvpScoreAndHpHud(true);
       this.audio.playRespawnReady();
@@ -1304,7 +1652,9 @@ class ArFpsDuelApp {
     }
 
     if (pkt.resMode === RES_MODE_RESPAWN_SYNC) {
-      this.hudState = applyHitConfirmToHudState(this.hudState, pkt, localId);
+      const spawnInvulnMs = this.matchAuthority.getConfig().spawnInvulnMs;
+      this.hudState = applyHitConfirmToHudState(this.hudState, pkt, localId, 100, this.respawnDurationMs, spawnInvulnMs);
+      this.zmif.notifyPeerRespawned(pkt.victimId);
       if (pkt.victimId === localId) {
         this.respawnAtLocalMs = 0;
         this.ammo = getWeaponSpecByLoadout(this.loadout).maxAmmo;
@@ -1312,21 +1662,56 @@ class ArFpsDuelApp {
         this.pvpStateOverlayEl.classList.add('hidden');
         this.dmgLowHpEl.classList.remove('active');
         this.audio.playRespawnReady();
+      } else {
+        this.oppRespawnEndLocalMs = 0;
+        this.oppInvulnEndLocalMs = now + spawnInvulnMs;
+        this.lastOppRespawnUiSec = -1;
       }
       this.updatePvpScoreAndHpHud();
       return;
     }
 
-    if (pkt.resMode === RES_MODE_REJECTED_COVER || pkt.resMode === RES_MODE_REJECTED_ANTICHEAT) {
+    if (pkt.resMode === RES_MODE_REJECTED_SPAWN_SHIELD) {
       if (pkt.shooterId === localId) {
+        this.hitFeedback.cancelOptimisticHit();
+        this.audio.playShieldDeflect();
+        this.showTacticalToast('SCUDO SPAWN', 'shield');
+        this.lastShotReason = 'Host: Scudo spawn attivo';
+      }
+      return;
+    }
+
+    if (pkt.resMode === RES_MODE_REJECTED_VICTIM_DEAD) {
+      if (pkt.shooterId === localId) {
+        this.hitFeedback.cancelOptimisticHit();
+        this.showTacticalToast('AVVERSARIO IN RESPAWN', 'muted');
+        this.lastShotReason = 'Host: Avversario in respawn';
+      }
+      return;
+    }
+
+    if (
+      pkt.resMode === RES_MODE_REJECTED_COVER ||
+      pkt.resMode === RES_MODE_REJECTED_ANTICHEAT ||
+      pkt.resMode === RES_MODE_RESYNC_REQUIRED
+    ) {
+      if (pkt.shooterId === localId) {
+        this.hitFeedback.cancelOptimisticHit();
         this.lastShotReason =
-          pkt.resMode === RES_MODE_REJECTED_COVER ? 'Host: Bloccato da copertura' : 'Host: Colpo rifiutato';
+          pkt.resMode === RES_MODE_REJECTED_COVER
+            ? 'Host: Bloccato da copertura'
+            : (pkt.matchFlags & HIT_FLAG_RESYNC_CLOCK) !== 0
+              ? 'Sincronizzazione orologio...'
+              : 'Host: Colpo rifiutato';
         this.edgeGlow.triggerShotPulse(
           pkt.resMode === RES_MODE_REJECTED_COVER ? 'COVER_BLOCKED' : 'MISS',
           false,
         );
         if (pkt.resMode === RES_MODE_REJECTED_COVER) {
           this.hitFeedback.triggerCoverBlocked();
+          this.showTacticalToast('COPERTURA', 'cover');
+        } else if ((pkt.matchFlags & HIT_FLAG_RESYNC_CLOCK) !== 0) {
+          this.showTacticalToast('SYNC OROLOGIO...', 'warn', 700);
         }
       }
       return;
@@ -1337,15 +1722,18 @@ class ArFpsDuelApp {
     }
 
     // Authoritatively sync both localHp & oppHp + scores
-    this.hudState = applyHitConfirmToHudState(this.hudState, pkt, localId);
+    this.hudState = applyHitConfirmToHudState(this.hudState, pkt, localId, 100, this.respawnDurationMs);
 
     const zone = ID_TO_HIT_ZONE[pkt.hitZoneId] ?? 'TORSO';
     const isElim = (pkt.matchFlags & HIT_FLAG_ELIMINATED) !== 0 || pkt.victimHp === 0;
     const isMatchOver = (pkt.matchFlags & HIT_FLAG_MATCH_OVER) !== 0;
 
-    // 1. Local player is the SHOOTER -> confirmed edge-glow surge + AAA damage number + hitmarker + opponent HP drop
+    // 1. Local player is the SHOOTER
     if (pkt.shooterId === localId) {
       this.hitCount++;
+      this.oppInvulnEndLocalMs = 0;
+      if (zone === 'HEAD') this.headshotsCount++;
+
       this.audio.playHitFeedback(zone, isElim);
       this.edgeGlow.triggerShotPulse(zone, false, isElim || zone === 'HEAD' ? 270 : 195);
       this.hitFeedback.triggerHit({
@@ -1355,23 +1743,45 @@ class ArFpsDuelApp {
       });
       this.lastShotReason = `HOST OK: ${zone} -${pkt.dmg} HP (avv ${pkt.victimHp} HP)`;
 
+      if (isElim) {
+        this.currentKillStreak++;
+        if (!isMatchOver) {
+          this.oppRespawnEndLocalMs = now + this.respawnDurationMs;
+          this.lastOppRespawnUiSec = -1;
+        }
+        if (this.currentKillStreak >= 4) {
+          this.showTacticalToast('UNSTOPPABLE!', 'hype', 1200);
+        } else if (this.currentKillStreak === 3) {
+          this.showTacticalToast('SERIE 3×', 'hype', 1100);
+        } else if (this.currentKillStreak === 2) {
+          this.showTacticalToast('SERIE 2×', 'hype', 1000);
+        } else if (zone === 'HEAD') {
+          this.showTacticalToast('TESTA • KO!', 'hype', 950);
+        }
+      } else if (zone === 'HEAD') {
+        this.showTacticalToast('TESTA!', 'hype', 650);
+      }
+
       if (isMatchOver) {
         this.showMatchOverOverlay(true);
       }
     }
 
-    // 2. Local player is the VICTIM -> Dark Noir directional vignette + threat arc + 3D weapon shake + sub-bass!
+    // 2. Local player is the VICTIM
     if (pkt.victimId === localId) {
+      this.oppInvulnEndLocalMs = 0;
       const dirX = Math.sin((pkt.incomingAngleDeg * Math.PI) / 180);
       this.triggerDirectionalDamageVignette(pkt.incomingAngleDeg);
       this.audio.playDamageReceived(pkt.incomingAngleDeg, isElim);
       this.weaponScene.triggerDamageShake(zone === 'HEAD' || isElim ? 1.4 : 0.9, dirX);
 
       if (isMatchOver) {
+        this.currentKillStreak = 0;
         this.showMatchOverOverlay(false);
       } else if (isElim) {
+        this.currentKillStreak = 0;
         this.respawnDurationMs = this.matchAuthority.getConfig().respawnDelayMs;
-        this.respawnAtLocalMs = performance.now() + this.respawnDurationMs;
+        this.respawnAtLocalMs = now + this.respawnDurationMs;
         this.lastRespawnUiSec = -1;
         const killerName = this.peerCallsigns.get(pkt.shooterId) ?? `P${pkt.shooterId}`;
         this.pvpStateOverlayEl.classList.remove('hidden', 'state-victory', 'state-defeat');
@@ -1382,6 +1792,7 @@ class ArFpsDuelApp {
         this.pvpRespawnBarWrapEl.classList.remove('hidden');
         this.pvpRespawnBarEl.style.transform = 'scaleX(1)';
         this.pvpStateDetailEl.textContent = `${killerName} • ${ZONE_LABELS_IT[zone]} (-${pkt.dmg} HP)`;
+        this.pvpMatchStatsEl?.classList.add('hidden');
         this.pvpStateActionsEl.classList.add('hidden');
       }
     }
@@ -1397,6 +1808,19 @@ class ArFpsDuelApp {
     this.pvpStateCountdownEl.classList.add('hidden');
     this.pvpRespawnBarWrapEl.classList.add('hidden');
     this.pvpStateDetailEl.textContent = `PUNTEGGIO FINALE  ${this.hudState.myScore} — ${this.hudState.oppScore}`;
+
+    // Populate GTA VI 3-cell editorial stats bar
+    const accuracyPct =
+      this.shotsFired > 0 ? Math.min(100, Math.round((this.hitCount / this.shotsFired) * 100)) : 0;
+    const avgPingMs =
+      this.rttSamples > 0
+        ? Math.round(this.rttSumMs / this.rttSamples)
+        : Math.round(this.lastNetStats?.rttMs ?? 0);
+    if (this.statAccuracyEl) this.statAccuracyEl.textContent = `${accuracyPct}%`;
+    if (this.statHeadshotsEl) this.statHeadshotsEl.textContent = String(this.headshotsCount);
+    if (this.statPingEl) this.statPingEl.textContent = avgPingMs > 0 ? `${avgPingMs} ms` : '-- ms';
+    this.pvpMatchStatsEl?.classList.remove('hidden');
+
     this.pvpStateActionsEl.classList.remove('hidden');
 
     if (this.transport.isHost()) {
@@ -1417,6 +1841,7 @@ class ArFpsDuelApp {
     prevHp: number,
     alive: boolean,
     instant: boolean,
+    deadLabel = 'KO',
   ): void {
     const ratio = Math.max(0, Math.min(1, hp / 100));
     const snapTrail = instant || hp >= prevHp;
@@ -1428,7 +1853,7 @@ class ArFpsDuelApp {
     fillEl.classList.add(hp > 55 ? 'hp--high' : hp > 25 ? 'hp--mid' : 'hp--low');
 
     sideEl.classList.toggle('duel-side--ko', !alive);
-    textEl.textContent = alive ? String(hp) : 'KO';
+    textEl.textContent = alive ? String(hp) : deadLabel;
   }
 
   private updatePvpScoreAndHpHud(instantTrail = false): void {
@@ -1445,6 +1870,13 @@ class ArFpsDuelApp {
       this.hudState.localAlive,
       instantTrail,
     );
+
+    const oppDeadSec =
+      !this.hudState.oppAlive && this.oppRespawnEndLocalMs > performance.now()
+        ? Math.ceil((this.oppRespawnEndLocalMs - performance.now()) / 1000)
+        : 0;
+    const oppDeadLabel = oppDeadSec > 0 ? `RESPAWN ${oppDeadSec}s` : 'KO';
+
     this.updateSingleHpBar(
       this.oppHpFillEl,
       this.oppHpTrailEl,
@@ -1454,17 +1886,21 @@ class ArFpsDuelApp {
       this.prevRenderedOppHp,
       this.hudState.oppAlive,
       instantTrail,
+      oppDeadLabel,
     );
 
     this.prevRenderedLocalHp = this.hudState.localHp;
     this.prevRenderedOppHp = this.hudState.oppHp;
 
     const showLowHp =
-      this.roomActive && !this.lobby.isOpen() && this.hudState.localHp > 0 && this.hudState.localHp <= 30;
+      this.roomActive &&
+      !this.soloPracticeMode &&
+      !this.lobby.isOpen() &&
+      this.hudState.localHp > 0 &&
+      this.hudState.localHp <= 30;
     this.dmgLowHpEl.classList.toggle('active', showLowHp);
   }
 
-  /** Distinct Dark Noir directional incoming damage shadow + inner threat arc (pure GPU opacity & transform). */
   private triggerDirectionalDamageVignette(incomingAngleDeg: number): void {
     window.clearTimeout(this.dmgVignetteTimer);
     const a = ((incomingAngleDeg % 360) + 360) % 360;
@@ -1498,40 +1934,77 @@ class ArFpsDuelApp {
     }, 85);
   }
 
+  private applyReticleVisualState(nextVisual: ReticleVisualState, nowMs: number): void {
+    if (nextVisual === this.lastReticleVisual) return;
+    // Subtle magnetic optical micro-tick on transition INTO head lock (250ms cooldown)
+    if (
+      nextVisual === 'head' &&
+      (this.lastReticleVisual === 'neutral' || this.lastReticleVisual === 'lock') &&
+      nowMs - this.lastHeadLockTickMs >= 250
+    ) {
+      this.lastHeadLockTickMs = nowMs;
+      this.audio.playHeadLockTick();
+    }
+    this.reticleEl.classList.remove(
+      'reticle--neutral',
+      'reticle--lock',
+      'reticle--head',
+      'reticle--cover',
+      'reticle--shield',
+      'reticle--dead',
+    );
+    this.reticleEl.classList.add(`reticle--${nextVisual}`);
+    this.lastReticleVisual = nextVisual;
+  }
+
   private updateReticleAndEdgeGlow(nowMs: number): void {
-    // O(1) Zero-GC fast path when no person is currently tracked in frame
-    if (this.targets.length === 0) {
+    if (this.visualQaPreviewMode !== null) return;
+    const isPvpConnected = !this.soloPracticeMode && this.transport.getConnectedPeerIds().length > 0;
+
+    // Honest state-aware reticle when opponent is dead in respawn (NEVER lights up cyan/orange!)
+    if (isPvpConnected && !this.hudState.oppAlive) {
       this.edgeGlow.setAimState('MISS', false);
       this.weaponScene.setAimLockHint('MISS', false);
-      if (this.lastReticleVisual !== 'neutral') {
-        this.reticleEl.classList.remove('reticle--neutral', 'reticle--lock', 'reticle--head', 'reticle--cover');
-        this.reticleEl.classList.add('reticle--neutral');
-        this.lastReticleVisual = 'neutral';
-      }
+      this.applyReticleVisualState('dead', nowMs);
       return;
     }
 
-    const reticleUV = this.getReticleVideoUV();
-    const vr = this.getCurrentVideoRect();
+    if (this.targets.length === 0) {
+      this.edgeGlow.setAimState('MISS', false);
+      this.weaponScene.setAimLockHint('MISS', false);
+      this.applyReticleVisualState('neutral', nowMs);
+      return;
+    }
+
+    const reticleUV = this.getReticleCvUV();
+    const cr = this.getCurrentCvRect();
     const preview = evaluateShotOnReticle({
       reticleUV,
       targets: this.targets,
       nowMs,
-      aspect: vr.srcW / Math.max(1, vr.srcH),
+      aspect: cr.cvAspect,
       imu: this.imu.peekSample(),
-      frameWidthPx: vr.srcW,
+      frameWidthPx: cr.w,
+      frameHeightPx: cr.h,
+      getGyroDelta: (fromTs, toTs) => this.imu.integrateGyroBetween(fromTs, toTs),
     });
 
     const zmifAssign =
       preview.targetTrackId !== null ? this.zmifAssignments.get(preview.targetTrackId) : undefined;
-    const isBystander =
-      this.transport.getConnectedPeerIds().length > 0 && zmifAssign?.status === 'BYSTANDER';
+    const isBystander = isPvpConnected && zmifAssign?.status === 'BYSTANDER';
 
-    // 1. Update 100% GPU-composited Ambient Edge Glow (zero DOM writes when state is unchanged)
+    // Ice-Blue Shield state when aiming at a respawned opponent still inside 1.2s spawn shield!
+    const oppShieldActive = isPvpConnected && this.oppInvulnEndLocalMs > nowMs;
+    if (oppShieldActive && preview.hit && !isBystander) {
+      this.edgeGlow.setAimState('MISS', false);
+      this.weaponScene.setAimLockHint('MISS', false);
+      this.applyReticleVisualState('shield', nowMs);
+      return;
+    }
+
     this.edgeGlow.setAimState(preview.hitZone, isBystander);
     this.weaponScene.setAimLockHint(preview.hitZone, isBystander);
 
-    // 2. Update ultra-minimal reticle color state (diffed to avoid 60 Hz DOM churn)
     let nextVisual: ReticleVisualState = 'neutral';
     if (!isBystander) {
       if (preview.hitZone === 'HEAD') nextVisual = 'head';
@@ -1539,11 +2012,7 @@ class ArFpsDuelApp {
       else if (preview.hitZone === 'COVER_BLOCKED') nextVisual = 'cover';
     }
 
-    if (nextVisual !== this.lastReticleVisual) {
-      this.reticleEl.classList.remove('reticle--neutral', 'reticle--lock', 'reticle--head', 'reticle--cover');
-      this.reticleEl.classList.add(`reticle--${nextVisual}`);
-      this.lastReticleVisual = nextVisual;
-    }
+    this.applyReticleVisualState(nextVisual, nowMs);
   }
 
   private runZmifAfterCvUpdate(
@@ -1552,8 +2021,55 @@ class ArFpsDuelApp {
     nowMs: number,
   ): void {
     if (!this.roomActive) return;
+
+    // Feed real-time mask-cropped CIE-Lab clothing descriptors to Z-MIF
+    for (const track of this.targets) {
+      if (track.clothingLab6 && track.clothingLab6.length >= 6) {
+        this.zmif.setTrackAppearance(track.trackId, track.clothingLab6);
+      }
+    }
+
     const { assignments, resolvedRetroactive } = this.zmif.update(this.targets, imuSample, nowMs, aspect);
     this.zmifAssignments = assignments;
+
+    // Auto-enroll friend's shirt/pants CIE-Lab colors once confidently locked (and share via PKT_REID_SIGNATURE!)
+    if (nowMs - this.lastReidTxMs >= 3500 && this.hudState.oppAlive) {
+      const peerIds = this.zmif.getActivePeerIds();
+      for (const track of this.targets) {
+        if (!track.clothingLab6 || track.clothingLab6.length < 6) continue;
+        const assign = assignments.get(track.trackId);
+        const isHighConfLock =
+          assign &&
+          assign.assignedPeerId !== null &&
+          assign.status === 'LOCKED' &&
+          assign.posterior >= 0.82;
+        const isSole1v1Established =
+          peerIds.length === 1 &&
+          this.targets.length === 1 &&
+          track.ageFrames >= 10 &&
+          assign?.status !== 'BYSTANDER';
+
+        const subjectId = isHighConfLock
+          ? assign!.assignedPeerId!
+          : isSole1v1Established
+            ? peerIds[0]
+            : null;
+        if (subjectId !== null) {
+          this.zmif.enrollPeerAppearance(subjectId, track.clothingLab6);
+          this.transport.broadcastReIdSignature({
+            subjectId,
+            observerId: this.transport.getLocalPeerId(),
+            confByte: Math.round((assign?.posterior ?? 0.85) * 255),
+            tsMs: Math.max(0, Math.round(this.transport.getSyncedNowMs())) >>> 0,
+            pcaEmb64: ZERO_EMB_64,
+            labUpperLower: track.clothingLab6,
+            luxHint: 500,
+          });
+          this.lastReidTxMs = nowMs;
+          break;
+        }
+      }
+    }
 
     for (const res of resolvedRetroactive) {
       if (res.status === 'RESOLVED' && res.victimPeerId !== null) {
@@ -1583,6 +2099,7 @@ class ArFpsDuelApp {
       } else {
         this.audio.playBystanderBlocked();
         this.edgeGlow.triggerShotPulse('MISS', true);
+        this.showTacticalToast('PASSANTE', 'muted');
       }
     }
   }
@@ -1640,16 +2157,26 @@ class ArFpsDuelApp {
       for (const ev of respawnEvents) {
         this.transport.sendHitConfirm(ev);
         this.handleHitConfirmPacket({ type: PKT_TYPE_HIT_CONFIRM, ...ev });
+        this.broadcastHostStateSyncNow(nowMs);
+      }
+
+      // 2 Hz Authoritative State Sync Heartbeat (every 500 ms) so Host & Guest NEVER desync!
+      if (nowMs - this.lastStateSyncTxMs >= 500) {
+        this.broadcastHostStateSyncNow(nowMs);
       }
     }
   }
 
   private loop(nowMs: number): void {
-    // Always schedule next RAF safely so a single-frame browser/GPU hiccup can never freeze the game!
     requestAnimationFrame((t) => this.loop(t));
 
     try {
-      const dtMs = Math.min(80, Math.max(1, nowMs - this.lastFrameMs));
+      const rawDtMs = nowMs - this.lastFrameMs;
+      // Detect mobile OS freeze/pause (> 400 ms) and proactively resync Guest clock!
+      if (this.lastFrameMs > 0 && rawDtMs > 400 && this.roomActive && !this.transport.isHost()) {
+        this.transport.triggerClockResyncBurst();
+      }
+      const dtMs = Math.min(80, Math.max(1, rawDtMs));
       const dtSec = dtMs / 1000;
       this.lastFrameMs = nowMs;
 
@@ -1662,9 +2189,9 @@ class ArFpsDuelApp {
         this.fpsFrames = 0;
       }
 
-      const inArena = this.roomActive && !this.lobby.isOpen();
+      const inArena = this.isInPlayableSession() && !this.lobby.isOpen();
 
-      // Update live respawn countdown & GPU progress bar without DOM thrashing
+      // Update live local respawn countdown & GPU progress bar
       if (this.roomActive && !this.hudState.localAlive && !this.hudState.matchOver && this.respawnAtLocalMs > 0) {
         const msLeft = Math.max(0, this.respawnAtLocalMs - nowMs);
         const secLeft = Math.ceil(msLeft / 1000);
@@ -1676,25 +2203,34 @@ class ArFpsDuelApp {
         }
       }
 
+      // Update live opponent respawn countdown in top HUD bar (`RESPAWN 3s`)
+      if (this.roomActive && !this.hudState.oppAlive && !this.hudState.matchOver && this.oppRespawnEndLocalMs > 0) {
+        const oppSecLeft = Math.max(0, Math.ceil((this.oppRespawnEndLocalMs - nowMs) / 1000));
+        if (oppSecLeft !== this.lastOppRespawnUiSec) {
+          this.lastOppRespawnUiSec = oppSecLeft;
+          this.oppHpTextEl.textContent = oppSecLeft > 0 ? `RESPAWN ${oppSecLeft}s` : 'KO';
+        }
+      }
+
       const imuSample = this.imu.peekSample();
       const gov = this.governor.getState();
       const cvIntervalMs = 1000 / Math.max(10, gov.targetCvHz);
 
-      // 0. 20 Hz Binary WebRTC Telemetry & Host Respawn Tick
+      // 0. 20 Hz Binary WebRTC Telemetry + Host Respawn & 2 Hz StateSync Heartbeat
       this.transmitPvpTelemetry20Hz(imuSample, nowMs);
 
-      // Skip heavy CV inference & weapon rendering while opaque Lobby overlay is open (saves mobile GPU & battery!)
       if (!inArena) return;
 
-      // 1. Camera CV Tick (off-main-thread WASM Worker on mobile + conservative GPU cadence so 60 FPS NEVER stalls!)
-      const cvProvider = this.yoloEngine.getStatus().provider;
+      // 1. Camera CV Tick (Visible-Viewport Cropped + Capture-Timestamped + Adaptive 160/200px Mobile Masks!)
+      const cvStatus = this.yoloEngine.getStatus();
+      const cvProvider = cvStatus.provider;
       const isWasmWorker = cvProvider === 'wasm-worker';
       const isMainThreadWasm = cvProvider === 'wasm';
-      const minCvCooldownMs = isMainThreadWasm ? 48 : this.isMobile ? 24 : 8;
+      const minCvCooldownMs = isMainThreadWasm ? 48 : this.isMobile ? 20 : 8;
       const effectiveCvIntervalMs = isMainThreadWasm
-        ? Math.max(115, cvIntervalMs)
+        ? Math.max(110, cvIntervalMs)
         : isWasmWorker || this.isMobile
-          ? Math.max(72, cvIntervalMs)
+          ? Math.max(66, cvIntervalMs)
           : cvIntervalMs;
       const hasNewVideoFrame = !this.rvfcBound || this.videoFrameSeq !== this.lastInferVideoSeq;
       if (
@@ -1707,13 +2243,15 @@ class ArFpsDuelApp {
       ) {
         this.lastCvDispatchMs = nowMs;
         this.lastInferVideoSeq = this.videoFrameSeq;
-        const aspect = (this.videoEl.videoWidth || 854) / Math.max(1, this.videoEl.videoHeight || 480);
+        const rawW = this.videoEl.videoWidth || 854;
+        const rawH = this.videoEl.videoHeight || 480;
+        const cropUv = computeVisibleVideoCrop(window.innerWidth, window.innerHeight, rawW, rawH, 0.06);
         const maxMaskSide = this.isIos
-          ? 120
+          ? 160
           : this.isMobile
             ? gov.level === 'L3_THERMAL_GUARD'
-              ? 144
-              : 168
+              ? 168
+              : 200
             : gov.level === 'L3_THERMAL_GUARD'
               ? 240
               : 320;
@@ -1723,29 +2261,78 @@ class ArFpsDuelApp {
             runPose: !this.isMobile && gov.enablePose,
             bilateralTightening: !this.isMobile,
             maxMaskSide,
+            cropUv,
           })
           .then((res) => {
             const finishMs = performance.now();
+            const prevFinish = this.lastCvFinishMs;
             this.lastCvFinishMs = finishMs;
             if (!res) return;
             this.lastCvLatencyMs = res.inferenceMs;
+            if (prevFinish > 0) {
+              const instHz = 1000 / Math.max(16, finishMs - prevFinish);
+              this.cvHzEma = this.cvHzEma === 0 ? instHz : this.cvHzEma * 0.75 + instHz * 0.25;
+            }
+            const prevCaptureTs = this.lastCvCaptureTsMs || res.captureTsMs;
+            this.lastCvCaptureTsMs = res.captureTsMs;
+            this.activeCropUv = res.cropUv;
+
+            const gyroDelta = this.imu.integrateGyroBetween(prevCaptureTs, res.captureTsMs);
             const curImu = this.imu.peekSample();
-            this.targets = this.tracker.update(res.instances, curImu, aspect, finishMs);
-            this.runZmifAfterCvUpdate(curImu, aspect, finishMs);
+            const cvAspect =
+              (rawW * res.cropUv.w) / Math.max(1, rawH * res.cropUv.h);
+
+            this.targets = this.tracker.update(res.instances, curImu, cvAspect, finishMs, {
+              captureTsMs: res.captureTsMs,
+              gyroDeltaRad: gyroDelta,
+            });
+            this.runZmifAfterCvUpdate(curImu, cvAspect, finishMs);
             this.imu.resetGyroDeltaSinceCv();
             const nextGov = this.governor.recordCvTick(res.inferenceMs, finishMs);
             this.traceRecorder.recordFrame('camera', curImu, res.inferenceMs, nextGov, this.targets);
           })
           .catch(() => {
             this.lastCvFinishMs = performance.now();
-            // Isolate transient CV frame error so loop recovers cleanly on next frame
           });
       }
 
-      // 2. Real-time Reticle Lock & Ultra-Lightweight GPU Perimeter Edge Glow
+      // 2. Real-time State-Aware Reticle Lock & Ultra-Lightweight GPU Perimeter Edge Glow
       this.updateReticleAndEdgeGlow(nowMs);
 
-      // 3. 60 Hz Ultra-Lightweight Pistol Sequential Pose Rig & Pooled Damage Popups
+      // 3. Opt-in X-Ray Field Diagnostic HUD (0.00 ms when disabled!)
+      if (this.xrayOverlay.isEnabled()) {
+        const cr = this.getCurrentCvRect();
+        const primaryAssign = this.targets[0]
+          ? this.zmifAssignments.get(this.targets[0].trackId)
+          : undefined;
+        const zmifSummary = primaryAssign
+          ? `${primaryAssign.assignedPeerId !== null ? `P${primaryAssign.assignedPeerId}` : primaryAssign.status} ${Math.round(primaryAssign.posterior * 100)}%`
+          : this.soloPracticeMode
+            ? `TRK ${this.targets.length}`
+            : '--';
+        const net = this.lastNetStats ?? this.transport.getStatsSnapshot();
+        this.xrayOverlay.render({
+          targets: this.targets,
+          assignments: this.zmifAssignments,
+          cvRect: cr,
+          aspect: cr.cvAspect,
+          nowMs,
+          getGyroDelta: (fromTs, toTs) => this.imu.integrateGyroBetween(fromTs, toTs),
+          telemetry: {
+            cvHz: this.cvHzEma || (this.lastCvLatencyMs > 0 ? 1000 / this.lastCvLatencyMs : 0),
+            cvMs: this.lastCvLatencyMs,
+            provider: cvStatus.provider,
+            inputSize: cvStatus.inputSize,
+            rttMs: net.rttMs,
+            icePath: net.icePath,
+            zmifSummary,
+            lastShotSummary: this.lastShotReason,
+            soloMode: this.soloPracticeMode,
+          },
+        });
+      }
+
+      // 4. 60 Hz Ultra-Lightweight Pistol Sequential Pose Rig & Pooled Damage Popups
       this.weaponScene.render(dtSec, imuSample);
       this.hitFeedback.update(dtSec);
     } catch {
@@ -1753,10 +2340,123 @@ class ArFpsDuelApp {
     }
   }
 
-  /** Opt-in `?qa=1&preview=...` state presets for deterministic visual QA of Arena combat & cinematic overlays. */
+  /** Injects a synthetic silhouette behind low cover for `?qa=1&debug=1` visual verification of X-Ray HUD. */
+  private injectVisualQaDebugTarget(): void {
+    const mw = 90;
+    const mh = 160;
+    const data = new Float32Array(mw * mh);
+    for (let y = 0; y < mh; y++) {
+      const v = (y + 0.5) / mh;
+      for (let x = 0; x < mw; x++) {
+        const u = (x + 0.5) / mw;
+        // Head dome [0.46..0.54] x [0.30..0.38], shoulders/torso [0.38..0.62] x [0.38..0.54] cut cleanly by low wall at 0.54
+        const inHead = Math.hypot((u - 0.50) / 0.045, (v - 0.34) / 0.042) <= 1.0;
+        const inTorso = u >= 0.38 && u <= 0.62 && v >= 0.38 && v <= 0.54;
+        if (inHead || inTorso) data[y * mw + x] = 0.95;
+      }
+    }
+    const mask = { width: mw, height: mh, data };
+    const bbox = { x: 0.38, y: 0.30, w: 0.24, h: 0.24 };
+    const now = performance.now();
+    this.cvHzEma = 14;
+    this.lastCvLatencyMs = 71;
+    this.lastShotReason = 'HIT_HEAD (5/5, 5.2m)';
+    this.targets = [
+      {
+        id: 1,
+        trackId: 1,
+        score: 0.94,
+        bbox,
+        mask,
+        maskCoverageRatio: 0.82,
+        keypoints: null,
+        estDistanceM: 5.2,
+        isPartiallyOccluded: true,
+        anatomyProfile: extractMaskAnatomyProfile(mask, bbox, true),
+        occlusionProfile: analyzeMaskOcclusion(mask, bbox, null, true),
+        ageFrames: 24,
+        missedFrames: 0,
+        center: [0.5, 0.42],
+        velTrue: [0, 0],
+        vertAccel: 0,
+        phoneUpScore: 0.88,
+        facingScore: 0.9,
+        captureTsMs: now,
+        lastCvTimestampMs: now,
+      },
+    ];
+    this.zmifAssignments.set(1, {
+      trackId: 1,
+      assignedPeerId: 2,
+      posterior: 0.94,
+      margin: 0.88,
+      nullPosterior: 0.06,
+      topCandidates: [{ peerId: 2, prob: 0.94 }],
+      kinScore: 0.82,
+      losScore: 0.76,
+      reidScore: 0.41,
+      status: 'LOCKED',
+    });
+  }
+
+  /** Opt-in `?qa=1&preview=...` state presets for deterministic visual QA of Arena HUD & overlays. */
   private applyVisualQaPreview(preview: string): void {
+    this.visualQaPreviewMode = preview;
     this.pvpOppNameEl.textContent = 'BRAVO';
     this.pvpLinkDotEl.classList.add('is-live');
+
+    if (preview === 'shield') {
+      this.hudState = {
+        ...this.hudState,
+        localHp: 88,
+        oppHp: 100,
+        myScore: 2,
+        oppScore: 1,
+        localAlive: true,
+        oppAlive: true,
+      };
+      this.updatePvpScoreAndHpHud(true);
+      this.applyReticleVisualState('shield', performance.now());
+      this.showTacticalToast('SCUDO SPAWN', 'shield', 60000);
+      return;
+    }
+
+    if (preview === 'respawn') {
+      this.hudState = {
+        ...this.hudState,
+        localHp: 82,
+        oppHp: 0,
+        myScore: 3,
+        oppScore: 1,
+        localAlive: true,
+        oppAlive: false,
+      };
+      this.oppRespawnEndLocalMs = performance.now() + 3000;
+      this.updatePvpScoreAndHpHud(true);
+      this.oppHpTextEl.textContent = 'RESPAWN 3s';
+      this.applyReticleVisualState('dead', performance.now());
+      this.showTacticalToast('AVVERSARIO IN RESPAWN', 'muted', 60000);
+      return;
+    }
+
+    if (preview === 'cover') {
+      this.hudState = {
+        ...this.hudState,
+        localHp: 74,
+        oppHp: 56,
+        myScore: 2,
+        oppScore: 2,
+        localAlive: true,
+        oppAlive: true,
+      };
+      this.updatePvpScoreAndHpHud(true);
+      this.applyReticleVisualState('cover', performance.now());
+      this.edgeGlow.setAimState('COVER_BLOCKED', false);
+      this.hitFeedback.triggerCoverBlocked();
+      this.showTacticalToast('COPERTURA', 'cover', 60000);
+      window.setInterval(() => this.hitFeedback.triggerCoverBlocked(), 700);
+      return;
+    }
 
     if (preview === 'combat') {
       this.hudState = {
@@ -1771,8 +2471,7 @@ class ArFpsDuelApp {
       this.ammo = 2;
       this.updateAmmoHud();
       this.updatePvpScoreAndHpHud(true);
-      this.reticleEl.classList.remove('reticle--neutral', 'reticle--lock', 'reticle--cover');
-      this.reticleEl.classList.add('reticle--head');
+      this.applyReticleVisualState('head', performance.now());
       const fireShowcase = () => {
         this.hitFeedback.triggerHit({ damage: 28, zone: 'TORSO', isElim: false });
         this.hitFeedback.triggerHit({ damage: 56, zone: 'HEAD', isElim: true });
@@ -1802,11 +2501,17 @@ class ArFpsDuelApp {
       this.pvpRespawnBarWrapEl.classList.remove('hidden');
       this.pvpRespawnBarEl.style.transform = 'scaleX(0.68)';
       this.pvpStateDetailEl.textContent = 'BRAVO • TESTA (-56 HP)';
+      this.pvpMatchStatsEl?.classList.add('hidden');
       this.pvpStateActionsEl.classList.add('hidden');
       return;
     }
 
     if (preview === 'vittoria') {
+      this.shotsFired = 18;
+      this.hitCount = 13;
+      this.headshotsCount = 4;
+      this.rttSumMs = 140;
+      this.rttSamples = 10;
       this.hudState = {
         ...this.hudState,
         localHp: 78,
@@ -1818,20 +2523,18 @@ class ArFpsDuelApp {
         matchOver: true,
       };
       this.updatePvpScoreAndHpHud(true);
-      this.pvpStateOverlayEl.classList.remove('hidden', 'state-victory', 'state-defeat');
-      this.pvpStateOverlayEl.classList.add('state-victory');
-      this.pvpStateKickerEl.textContent = 'MISSIONE COMPIUTA';
-      this.pvpStateTitleEl.textContent = 'VITTORIA';
-      this.pvpStateCountdownEl.classList.add('hidden');
-      this.pvpRespawnBarWrapEl.classList.add('hidden');
-      this.pvpStateDetailEl.textContent = 'PUNTEGGIO FINALE  5 — 2';
-      this.pvpStateActionsEl.classList.remove('hidden');
+      this.showMatchOverOverlay(true);
       this.btnPvpRematchEl.disabled = false;
       this.btnPvpRematchEl.textContent = 'RIVINCITA';
       return;
     }
 
     if (preview === 'sconfitta') {
+      this.shotsFired = 20;
+      this.hitCount = 11;
+      this.headshotsCount = 2;
+      this.rttSumMs = 210;
+      this.rttSamples = 10;
       this.hudState = {
         ...this.hudState,
         localHp: 0,
@@ -1843,20 +2546,11 @@ class ArFpsDuelApp {
         matchOver: true,
       };
       this.updatePvpScoreAndHpHud(true);
-      this.pvpStateOverlayEl.classList.remove('hidden', 'state-victory', 'state-defeat');
-      this.pvpStateOverlayEl.classList.add('state-defeat');
-      this.pvpStateKickerEl.textContent = 'DUELLO CONCLUSO';
-      this.pvpStateTitleEl.textContent = 'SCONFITTA';
-      this.pvpStateCountdownEl.classList.add('hidden');
-      this.pvpRespawnBarWrapEl.classList.add('hidden');
-      this.pvpStateDetailEl.textContent = 'PUNTEGGIO FINALE  3 — 5';
-      this.pvpStateActionsEl.classList.remove('hidden');
-      this.btnPvpRematchEl.disabled = true;
-      this.btnPvpRematchEl.textContent = 'ATTESA RIVINCITA HOST...';
+      this.showMatchOverOverlay(false);
     }
   }
 
-  /** Headless diagnostics & visual QA inspection handle (zero visible HUD clutter) */
+  /** Headless diagnostics & visual QA inspection handle */
   public getDiagnosticsHandle() {
     return {
       enterVisualQaArena: () => {
@@ -1872,6 +2566,11 @@ class ArFpsDuelApp {
           requestAnimationFrame((t) => this.loop(t));
         }
       },
+      toggleXrayDebug: (force?: boolean) => {
+        if (typeof force === 'boolean') this.xrayOverlay.setEnabled(force);
+        else this.xrayOverlay.toggle();
+        return this.xrayOverlay.isEnabled();
+      },
       triggerVisualQaShot: (zone: HitZone = 'TORSO', damage?: number, isElim = false) => {
         const dmg =
           damage ??
@@ -1881,6 +2580,7 @@ class ArFpsDuelApp {
         this.edgeGlow.triggerShotPulse(zone, false);
         if (zone === 'COVER_BLOCKED') {
           this.hitFeedback.triggerCoverBlocked();
+          this.showTacticalToast('COPERTURA', 'cover');
         } else if (dmg > 0) {
           this.hitFeedback.triggerHit({ damage: dmg, zone, isElim });
         }
@@ -1905,6 +2605,8 @@ class ArFpsDuelApp {
       },
       getPvpState: () => ({
         pvpMode: this.roomActive,
+        soloPracticeMode: this.soloPracticeMode,
+        xrayDebugEnabled: this.xrayOverlay.isEnabled(),
         roomCode: this.transport.getRoomCode(),
         localPeerId: this.transport.getLocalPeerId(),
         isHost: this.transport.isHost(),
@@ -1917,6 +2619,8 @@ class ArFpsDuelApp {
         myScore: this.hudState.myScore,
         oppScore: this.hudState.oppScore,
         hitCount: this.hitCount,
+        shotsFired: this.shotsFired,
+        headshotsCount: this.headshotsCount,
         blockedCount: this.blockedCount,
         fps: this.fpsDisplay,
         cvLatencyMs: this.lastCvLatencyMs,

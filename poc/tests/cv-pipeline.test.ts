@@ -21,7 +21,7 @@ import {
   parseYolo26PoseOutput,
   parseYoloSegOutputs,
 } from '../src/cv/yoloParsers';
-import { remapGyroToCameraAxes } from '../src/sensors/imuController';
+import { ImuController, remapGyroToCameraAxes } from '../src/sensors/imuController';
 
 const ZERO_IMU: ImuSample = {
   timestampMs: 1000,
@@ -98,10 +98,27 @@ describe('1. Gyro Homography & iOS Orientation Axis Remapping', () => {
     expect(Math.abs(vTrue[1])).toBeLessThan(1e-5);
   });
 
-  it('remaps portrait vs landscape gyro axes properly for iPhone Safari', () => {
-    expect(remapGyroToCameraAxes(1, 2, 3, 0, true)).toEqual([1, 2, 3]);
-    expect(remapGyroToCameraAxes(1, 2, 3, 90, true)).toEqual([-2, 1, 3]);
-    expect(remapGyroToCameraAxes(1, 2, 3, 270, true)).toEqual([2, -1, 3]);
+  it('remaps W3C rotationRate (beta=pitch, gamma=yaw, alpha=roll) across all 4 screen orientations & integrates time windows', () => {
+    // W3C spec: alpha=Z (roll), beta=X (pitch), gamma=Y (yaw) -> right-handed camera [wx=pitch-up, wy=yaw-right, wz=roll-cw]
+    // Portrait (0°): [+beta, -gamma, -alpha]
+    expect(remapGyroToCameraAxes(1, 2, 3, 0, true)).toEqual([2, -3, -1]);
+    expect(remapGyroToCameraAxes(1, 2, 3, 0, false)).toEqual([2, -3, -1]);
+    // Landscape-left (90° CCW): [-gamma, -beta, -alpha]
+    expect(remapGyroToCameraAxes(1, 2, 3, 90, true)).toEqual([-3, -2, -1]);
+    // Upside-down portrait (180°): [-beta, +gamma, -alpha]
+    expect(remapGyroToCameraAxes(1, 2, 3, 180, true)).toEqual([-2, 3, -1]);
+    // Landscape-right (270° CW): [+gamma, +beta, -alpha]
+    expect(remapGyroToCameraAxes(1, 2, 3, 270, true)).toEqual([3, 2, -1]);
+
+    // Timed inertial ring buffer integrates exact rotation over arbitrary [fromTsMs, toTsMs]
+    const imu = new ImuController();
+    for (let t = 1000; t <= 1200; t += 16) {
+      imu.pushGyroSample(t, 0.5, 1.0, -0.25);
+    }
+    const [dP, dY, dR] = imu.integrateGyroBetween(1020, 1150); // 130 ms exact window
+    expect(dP).toBeCloseTo(0.5 * 0.13, 3);
+    expect(dY).toBeCloseTo(1.0 * 0.13, 3);
+    expect(dR).toBeCloseTo(-0.25 * 0.13, 3);
   });
 });
 

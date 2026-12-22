@@ -106,6 +106,7 @@ export class HitFeedbackController {
   private markerDuration = 0.16;
   private markerIsHead = false;
   private markerIsElim = false;
+  private markerIsOptimistic = false;
 
   private ringTimer = 0;
   private ringDuration = 0.2;
@@ -166,9 +167,10 @@ export class HitFeedbackController {
     const x = opts.screenX ?? this.anchorX;
     const y = opts.screenY ?? this.anchorY;
 
-    // 1. Reticle Hitmarker & Shockwave Ring
+    // 1. Reticle Hitmarker & Shockwave Ring (full authoritative confirmation upgrades any optimistic preview)
     this.markerIsHead = isHead;
     this.markerIsElim = isElim;
+    this.markerIsOptimistic = false;
     this.markerDuration = isHead || isElim ? 0.24 : 0.16;
     this.markerTimer = this.markerDuration;
     this.applyHitMarkerClasses(true, isHead, isElim);
@@ -196,8 +198,41 @@ export class HitFeedbackController {
     }
   }
 
+  /**
+   * Sub-16ms optimistic local micro-prediction flash (opacity 0.55) when firing on a live locked target.
+   * Upgraded seamlessly to full hitmarker + damage popup once Host's PKT_HIT_CONFIRM arrives (~15-40 ms).
+   */
+  public triggerOptimisticHit(zone: HitZone): void {
+    const kind = resolveDamagePopKind(zone);
+    if (!kind) return;
+    const isHead = kind === 'head';
+    this.markerIsHead = isHead;
+    this.markerIsElim = false;
+    this.markerIsOptimistic = true;
+    this.markerDuration = 0.095;
+    this.markerTimer = this.markerDuration;
+    this.applyHitMarkerClasses(true, isHead, false);
+    if (this.hitMarkerEl) {
+      this.hitMarkerEl.style.opacity = '0.55';
+      this.hitMarkerEl.style.transform = `scale(${isHead ? '1.14' : '1.04'}) rotate(45deg)`;
+    }
+  }
+
+  /** Cancels an unconfirmed optimistic flash if the Host rejects the shot (e.g. spawn shield or cover). */
+  public cancelOptimisticHit(): void {
+    if (!this.markerIsOptimistic) return;
+    this.markerIsOptimistic = false;
+    this.markerTimer = 0;
+    if (this.hitMarkerEl) {
+      this.applyHitMarkerClasses(false, false, false);
+      this.hitMarkerEl.style.opacity = '0';
+      this.hitMarkerEl.style.transform = 'scale(0.65) rotate(45deg)';
+    }
+  }
+
   /** Shows a muted amber cover-deflect indicator beside the reticle (zero damage number). */
   public triggerCoverBlocked(): void {
+    this.cancelOptimisticHit();
     this.coverTimer = this.coverDuration;
     if (this.coverBadgeEl) {
       this.coverBadgeEl.style.opacity = '1';
@@ -226,17 +261,27 @@ export class HitFeedbackController {
       if (this.hitMarkerEl) {
         const p = 1 - this.markerTimer / this.markerDuration;
         if (this.markerTimer <= 0) {
+          this.markerIsOptimistic = false;
           this.applyHitMarkerClasses(false, false, false);
           this.hitMarkerEl.style.opacity = '0';
           this.hitMarkerEl.style.transform = 'scale(0.65) rotate(45deg)';
         } else {
-          const peakScale = this.markerIsHead ? 1.46 : this.markerIsElim ? 1.42 : 1.24;
+          const peakScale = this.markerIsOptimistic
+            ? this.markerIsHead
+              ? 1.18
+              : 1.06
+            : this.markerIsHead
+              ? 1.46
+              : this.markerIsElim
+                ? 1.42
+                : 1.24;
           const settleScale = this.markerIsHead ? 1.12 : 1.0;
           const scale =
             p < 0.22
               ? 0.72 + (peakScale - 0.72) * (p / 0.22)
               : peakScale + (settleScale - peakScale) * Math.min(1, (p - 0.22) / 0.45);
-          const alpha = p < 0.58 ? 1 : Math.max(0, 1 - (p - 0.58) / 0.42);
+          const baseAlpha = this.markerIsOptimistic ? 0.55 : 1.0;
+          const alpha = (p < 0.58 ? 1 : Math.max(0, 1 - (p - 0.58) / 0.42)) * baseAlpha;
           this.hitMarkerEl.style.opacity = alpha.toFixed(3);
           this.hitMarkerEl.style.transform = `scale(${scale.toFixed(3)}) rotate(45deg)`;
         }

@@ -14,42 +14,67 @@ interface WebkitDeviceOrientationEvent extends DeviceOrientationEvent {
   webkitCompassHeading?: number;
 }
 
+/** Maximum single-window gyro warp clamp (~22 deg) so stale CV frames never throw masks off-screen. */
+export const MAX_GYRO_INTEGRATION_RAD = (22 * Math.PI) / 180;
+
 /**
- * Maps raw device rotationRate (alpha=X, beta=Y, gamma=Z in rad/s) into camera-local
- * (wx=pitch-up, wy=yaw-right, wz=roll) accounting for screen orientation (portrait 0, landscape +-90)
- * and iOS Safari sign conventions.
+ * Physically exact W3C `DeviceMotionEvent.rotationRate` axis remapping into right-handed camera-local frame:
+ *
+ * W3C Device Frame (portrait upright, looking at screen):
+ *   +X = screen right  -> `beta`  (rad/s around +X): +beta tilts top toward user -> rear camera pitches UP
+ *   +Y = screen up     -> `gamma` (rad/s around +Y): +gamma turns rear camera LEFT (-yaw), -gamma turns RIGHT (+yaw)
+ *   +Z = out of screen -> `alpha` (rad/s around +Z): +alpha rolls screen CCW (-roll), -alpha rolls CW (+roll)
+ *
+ * Right-Handed Camera Frame (matching `homography.ts` image UV):
+ *   +X_cam = image right (+u)   -> wx = pitch UP
+ *   +Y_cam = image down  (+v)   -> wy = yaw RIGHT
+ *   +Z_cam = optical forward    -> wz = roll CW
+ *
+ * Exact orthogonal projections across all 4 screen orientations (`screen.orientation.angle`):
+ *   - 0°   (Portrait):        cam_x = +e_x, cam_y = -e_y, cam_z = -e_z => [ +beta,  -gamma, -alpha ]
+ *   - 90°  (Landscape-left):  cam_x = -e_y, cam_y = -e_x, cam_z = -e_z => [ -gamma, -beta,  -alpha ]
+ *   - 180° (Portrait-down):   cam_x = -e_x, cam_y = +e_y, cam_z = -e_z => [ -beta,  +gamma, -alpha ]
+ *   - 270° (Landscape-right): cam_x = +e_y, cam_y = +e_x, cam_z = -e_z => [ +gamma, +beta,  -alpha ]
+ *
+ * Both modern iOS Safari (CoreMotion right-hand frame) and Android Chrome (W3C right-hand frame)
+ * report `rotationRate` in deg/s with identical right-handed axis orientation (converted to rad/s before calling).
  */
 export function remapGyroToCameraAxes(
   rawAlphaRad: number,
   rawBetaRad: number,
   rawGammaRad: number,
   screenAngleDeg: number,
-  isIosSafari: boolean,
+  _isIosSafari: boolean,
 ): [number, number, number] {
-  // iOS Safari reports rotationRate in deg/s (converted before calling) with opposite screen-X sign on some axes
-  const iosSign = isIosSafari ? 1 : 1;
-  const angle = ((screenAngleDeg % 360) + 360) % 360;
+  const angle = ((Math.round(screenAngleDeg / 90) * 90) % 360 + 360) % 360;
+  // Clean -0 to +0 for deterministic equality checks
+  const clean = (v: number) => (v === 0 ? 0 : v);
 
-  // Device held upright looking through rear camera:
-  // Portrait (0 deg): pitch around device X (alpha), yaw around device Y (beta), roll around device Z (gamma)
   if (angle === 90) {
-    // Landscape-left (home bar on right): pitch is device -Y, yaw is device X
-    return [-rawBetaRad * iosSign, rawAlphaRad * iosSign, rawGammaRad];
+    // Landscape-left (device rotated 90° CCW, top of phone on left): pitch = -gamma, yaw = -beta, roll = -alpha
+    return [clean(-rawGammaRad), clean(-rawBetaRad), clean(-rawAlphaRad)];
   }
   if (angle === 270) {
-    // Landscape-right (home bar on left): pitch is device Y, yaw is device -X
-    return [rawBetaRad * iosSign, -rawAlphaRad * iosSign, rawGammaRad];
+    // Landscape-right (device rotated 90° CW, top of phone on right): pitch = +gamma, yaw = +beta, roll = -alpha
+    return [clean(rawGammaRad), clean(rawBetaRad), clean(-rawAlphaRad)];
   }
   if (angle === 180) {
-    return [-rawAlphaRad * iosSign, -rawBetaRad * iosSign, rawGammaRad];
+    // Upside-down portrait: pitch = -beta, yaw = +gamma, roll = -alpha
+    return [clean(-rawBetaRad), clean(rawGammaRad), clean(-rawAlphaRad)];
   }
-  return [rawAlphaRad * iosSign, rawBetaRad * iosSign, rawGammaRad];
+  // Portrait (0°): pitch = +beta, yaw = -gamma, roll = -alpha
+  return [clean(rawBetaRad), clean(-rawGammaRad), clean(-rawAlphaRad)];
 }
 
+/** Ring buffer capacity: 48 samples @ 60 Hz covers ~800 ms (well above 450 ms CV+network horizon). */
+const GYRO_RING_CAPACITY = 48;
+
 /**
- * Unified 60 Hz IMU + Orientation-Aware Gyro Integrator + Compass + Screen Wake Lock Controller.
- * Integrates incremental gyro rotation between CV ticks so 60 Hz silhouette warping stays
- * physically glued to moving/panned camera views on iPhone Safari (portrait & landscape).
+ * Unified 60 Hz IMU + Timed Inertial Ring Buffer + Orientation-Aware Gyro Integrator + Compass + Wake Lock.
+ *
+ * Integrates exact camera rotation `[dPitch, dYaw, dRoll]` over ANY arbitrary `[fromTsMs, toTsMs]` window
+ * (e.g., from exact camera capture timestamp `captureTsMs` to current reticle/shot timestamp `nowMs`),
+ * keeping hitboxes & silhouettes physically glued at 60 FPS even when WASM CV runs at 6-12 Hz!
  */
 export class ImuController {
   private sample: ImuSample = {
@@ -72,7 +97,15 @@ export class ImuController {
   private sensorActive = false;
   private wakeLock: WakeLockSentinel | null = null;
 
-  // Integrated gyro radians since latest CV frame (for exact 60 Hz mask warping!)
+  // Zero-GC Timed Inertial Ring Buffer (last ~450-800 ms @ 60 Hz)
+  private readonly gyroTsRing = new Float64Array(GYRO_RING_CAPACITY);
+  private readonly gyroWxRing = new Float32Array(GYRO_RING_CAPACITY);
+  private readonly gyroWyRing = new Float32Array(GYRO_RING_CAPACITY);
+  private readonly gyroWzRing = new Float32Array(GYRO_RING_CAPACITY);
+  private gyroRingCursor = 0;
+  private gyroRingCount = 0;
+
+  // Integrated gyro radians since latest CV reset (backward-compatible helper)
   private accumPitchRad = 0;
   private accumYawRad = 0;
   private accumRollRad = 0;
@@ -115,11 +148,111 @@ export class ImuController {
   }
 
   /**
+   * Appends a camera-local angular velocity sample (rad/s) into the zero-GC timed ring buffer.
+   * Public so deterministic unit tests and hardware motion events share the exact same integrator.
+   */
+  public pushGyroSample(tsMs: number, wx: number, wy: number, wz: number): void {
+    const idx = this.gyroRingCursor;
+    this.gyroTsRing[idx] = tsMs;
+    this.gyroWxRing[idx] = wx;
+    this.gyroWyRing[idx] = wy;
+    this.gyroWzRing[idx] = wz;
+    this.gyroRingCursor = (idx + 1) % GYRO_RING_CAPACITY;
+    if (this.gyroRingCount < GYRO_RING_CAPACITY) {
+      this.gyroRingCount++;
+    }
+  }
+
+  /**
+   * Integrates exact camera rotation `[dPitch, dYaw, dRoll]` (radians) over `[fromTsMs, toTsMs]`
+   * using trapezoidal interpolation over the zero-GC inertial ring buffer.
+   * Clamped to +-22 deg per axis so stale CV frames never throw hitboxes off-screen.
+   */
+  public integrateGyroBetween(fromTsMs: number, toTsMs: number): [number, number, number] {
+    if (toTsMs <= fromTsMs || this.gyroRingCount === 0) {
+      return [0, 0, 0];
+    }
+
+    // Clamp integration span to the latest 450 ms window
+    const clampedFrom = Math.max(fromTsMs, toTsMs - 450);
+    const count = this.gyroRingCount;
+    const oldestSlot =
+      count < GYRO_RING_CAPACITY ? 0 : this.gyroRingCursor;
+
+    let dPitch = 0;
+    let dYaw = 0;
+    let dRoll = 0;
+
+    // Single-sample case: piecewise constant over overlap (capped to 40 ms extrapolation)
+    if (count === 1) {
+      const t0 = this.gyroTsRing[oldestSlot];
+      const dtSec = Math.min(0.04, Math.max(0, (toTsMs - Math.max(clampedFrom, t0)) / 1000));
+      dPitch = this.gyroWxRing[oldestSlot] * dtSec;
+      dYaw = this.gyroWyRing[oldestSlot] * dtSec;
+      dRoll = this.gyroWzRing[oldestSlot] * dtSec;
+    } else {
+      for (let i = 0; i < count - 1; i++) {
+        const s0 = (oldestSlot + i) % GYRO_RING_CAPACITY;
+        const s1 = (oldestSlot + i + 1) % GYRO_RING_CAPACITY;
+        const t0 = this.gyroTsRing[s0];
+        const t1 = this.gyroTsRing[s1];
+        if (t1 <= t0 || t1 <= clampedFrom || t0 >= toTsMs) continue;
+
+        const segStart = Math.max(t0, clampedFrom);
+        const segEnd = Math.min(t1, toTsMs);
+        const segDtSec = (segEnd - segStart) / 1000;
+        if (segDtSec <= 0) continue;
+
+        const span = t1 - t0;
+        const fStart = (segStart - t0) / span;
+        const fEnd = (segEnd - t0) / span;
+        const fMid = (fStart + fEnd) * 0.5;
+
+        // Exact trapezoidal integral of linearly interpolated segment == midpoint value * segDtSec
+        const midWx = this.gyroWxRing[s0] + (this.gyroWxRing[s1] - this.gyroWxRing[s0]) * fMid;
+        const midWy = this.gyroWyRing[s0] + (this.gyroWyRing[s1] - this.gyroWyRing[s0]) * fMid;
+        const midWz = this.gyroWzRing[s0] + (this.gyroWzRing[s1] - this.gyroWzRing[s0]) * fMid;
+
+        dPitch += midWx * segDtSec;
+        dYaw += midWy * segDtSec;
+        dRoll += midWz * segDtSec;
+      }
+
+      // Small tail extrapolation if `toTsMs` is up to 32 ms ahead of the newest 60 Hz IMU packet
+      const newestSlot = (oldestSlot + count - 1) % GYRO_RING_CAPACITY;
+      const newestTs = this.gyroTsRing[newestSlot];
+      if (toTsMs > newestTs && newestTs >= clampedFrom - 32) {
+        const tailStart = Math.max(newestTs, clampedFrom);
+        const tailDtSec = Math.min(0.032, Math.max(0, (toTsMs - tailStart) / 1000));
+        dPitch += this.gyroWxRing[newestSlot] * tailDtSec;
+        dYaw += this.gyroWyRing[newestSlot] * tailDtSec;
+        dRoll += this.gyroWzRing[newestSlot] * tailDtSec;
+      }
+
+      // Small leading hold if `clampedFrom` slightly precedes the oldest sample (e.g. startup)
+      const firstTs = this.gyroTsRing[oldestSlot];
+      if (clampedFrom < firstTs && firstTs < toTsMs) {
+        const leadDtSec = Math.min(0.032, Math.max(0, (Math.min(firstTs, toTsMs) - clampedFrom) / 1000));
+        dPitch += this.gyroWxRing[oldestSlot] * leadDtSec;
+        dYaw += this.gyroWyRing[oldestSlot] * leadDtSec;
+        dRoll += this.gyroWzRing[oldestSlot] * leadDtSec;
+      }
+    }
+
+    const cap = MAX_GYRO_INTEGRATION_RAD;
+    return [
+      Math.max(-cap, Math.min(cap, dPitch)),
+      Math.max(-cap, Math.min(cap, dYaw)),
+      Math.max(-cap, Math.min(cap, dRoll)),
+    ];
+  }
+
+  /**
    * Returns integrated camera rotation [dPitch, dYaw, dRoll] in radians since latest CV frame.
-   * Clamped to +-18 deg so stale CV frames never throw overlays off-screen.
+   * Clamped to +-22 deg so stale CV frames never throw overlays off-screen.
    */
   public getAccumulatedGyroRad(): [number, number, number] {
-    const cap = 0.31; // ~18 deg max warp
+    const cap = MAX_GYRO_INTEGRATION_RAD;
     return [
       Math.max(-cap, Math.min(cap, this.accumPitchRad)),
       Math.max(-cap, Math.min(cap, this.accumYawRad)),
@@ -228,18 +361,21 @@ export class ImuController {
       );
 
       // Deadzone suppresses MEMS micro-jitter while preserving fast pan responsiveness
-      const deadzone = 0.016;
+      const deadzone = 0.015;
       const cleanX = Math.abs(rx) < deadzone ? 0 : rx;
       const cleanY = Math.abs(ry) < deadzone ? 0 : ry;
       const cleanZ = Math.abs(rz) < deadzone ? 0 : rz;
 
-      // Low-pass smooth for weapon sway & velocity estimation
+      // Record exact raw clean angular velocity into the timed ring buffer for zero-lag CV compensation!
+      this.pushGyroSample(now, cleanX, cleanY, cleanZ);
+
+      // Low-pass smooth for weapon sway & telemetry reporting
       const lpf = 0.55;
       this.sample.wx = this.sample.wx * (1 - lpf) + cleanX * lpf;
       this.sample.wy = this.sample.wy * (1 - lpf) + cleanY * lpf;
       this.sample.wz = this.sample.wz * (1 - lpf) + cleanZ * lpf;
 
-      // Integrate raw clean angular motion for exact 60 Hz silhouette warping
+      // Integrate raw clean angular motion for backward-compatible delta reads
       this.accumPitchRad += cleanX * dtSec;
       this.accumYawRad += cleanY * dtSec;
       this.accumRollRad += cleanZ * dtSec;
@@ -278,10 +414,13 @@ export class ImuController {
     if (this.lastMouseMs > 0) {
       const dx = (e.clientX - this.lastMouseX) / Math.max(1, window.innerWidth);
       const dy = (e.clientY - this.lastMouseY) / Math.max(1, window.innerHeight);
-      this.sample.wy = Math.max(-2.5, Math.min(2.5, (dx / dt) * 1.1));
-      this.sample.wx = Math.max(-2.5, Math.min(2.5, (-dy / dt) * 1.1));
+      const wy = Math.max(-2.5, Math.min(2.5, (dx / dt) * 1.1));
+      const wx = Math.max(-2.5, Math.min(2.5, (-dy / dt) * 1.1));
+      this.sample.wy = wy;
+      this.sample.wx = wx;
       this.sample.timestampMs = now;
       this.sample.source = 'mouse-fallback';
+      this.pushGyroSample(now, wx, wy, 0);
     }
     this.lastMouseX = e.clientX;
     this.lastMouseY = e.clientY;

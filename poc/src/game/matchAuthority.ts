@@ -4,19 +4,24 @@ import {
   HIT_FLAG_ELIMINATED,
   HIT_FLAG_MATCH_OVER,
   HIT_FLAG_RESPAWNED,
+  HIT_FLAG_RESYNC_CLOCK,
   HIT_FLAG_SHOOTER_WINS,
   ID_TO_HIT_ZONE,
   ID_TO_WEAPON,
   POSTURE_FLAG_CROUCHING,
+  POSTURE_FLAG_FIRING,
   POSTURE_FLAG_RELOADING,
   RES_MODE_IMMEDIATE,
   RES_MODE_MATCH_RESET,
   RES_MODE_REJECTED_ANTICHEAT,
   RES_MODE_REJECTED_COVER,
+  RES_MODE_REJECTED_SPAWN_SHIELD,
+  RES_MODE_REJECTED_VICTIM_DEAD,
   RES_MODE_RESPAWN_SYNC,
   RES_MODE_RETROACTIVE,
   type HitConfirmPacket,
   type ShotEventPacket,
+  type StateSyncPacket,
   unpackOcclFlags,
 } from '../net/binaryProtocol';
 
@@ -77,6 +82,7 @@ export interface PlayerMatchState {
   activeWeaponId: number;
   ammoByWeapon: Record<number, number>;
   reloadingUntilMs: number;
+  wasReloading: boolean;
   lastShotTsMs: number;
   antiCheatViolations: number;
   rewindHistory: PlayerRewindSnapshot[];
@@ -89,17 +95,21 @@ export interface ShotValidationOutcome {
   confirmPacket: Omit<HitConfirmPacket, 'type'> | null;
 }
 
-const REWIND_RETENTION_MS = 2200; // Covers 200ms standard rewind + 1.5s retroactive resolution
+const REWIND_RETENTION_MS = 2200;
 
 /**
- * Authoritative 1v1 Tactical Duel Host Engine.
+ * Authoritative 1v1 Tactical Duel Host Engine (Bulletproof Piazzetta Edition).
  *
- * Implements:
- *  - Synchronized HP (100), score, elimination, 4s respawn countdown & victory condition (first to 5)
- *  - 200 ms Lag Compensation Rewind Buffer for fair LAN/4G hit registration without ghost kills
- *  - Dual-Send PKT_SHOT_EVENT deduplication via bounded (shooterId, shotSeq) set
- *  - Host-Authoritative Anti-Cheat: weapon fire-rate, ammo/reload tracking, mask stencil >= 3,
- *    server-side damage calculation, and timestamp replay bounds.
+ * Key Invariants:
+ *  - Dynamic Spawn Protection: `sampleRewindState` ALWAYS computes `spawnInvuln = targetTsMs < player.spawnInvulnUntilMs`
+ *    (eliminating permanent post-respawn God-Mode when UDP telemetry skips!).
+ *  - Shoot-to-Break Spawn Protection: firing immediately cancels the shooter's own spawn shield.
+ *  - Chronologically Sorted Rewind Buffer: absorbs out-of-order UDP `telemetry-unreliable` datagrams cleanly.
+ *  - Bug-Free Ammo & Reload Tracking: rising-edge reload detection, non-destructive rejected shots,
+ *    and exact `prevShotTsMs` preservation before update.
+ *  - Distinct Rejection Modes: `RES_MODE_REJECTED_SPAWN_SHIELD`, `RES_MODE_REJECTED_VICTIM_DEAD`,
+ *    `RES_MODE_REJECTED_COVER`, plus `HIT_FLAG_RESYNC_CLOCK` for rapid ClockSync recovery on OS drift.
+ *  - 2 Hz Authoritative State Sync Heartbeat (`buildStateSyncPacket`).
  */
 export class MatchAuthority {
   private config: MatchConfig;
@@ -150,6 +160,7 @@ export class MatchAuthority {
         2: WEAPON_SPECS_BY_ID[2].maxAmmo,
       },
       reloadingUntilMs: 0,
+      wasReloading: false,
       lastShotTsMs: -10000,
       antiCheatViolations: 0,
       rewindHistory: [
@@ -179,7 +190,17 @@ export class MatchAuthority {
     return Array.from(this.players.values());
   }
 
-  /** Records a 20 Hz telemetry snapshot into the player's Lag Compensation Rewind Buffer. */
+  /**
+   * Immediately cancels a player's spawn invulnerability when they fire ANY shot (hit, cover, or miss)
+   * so post-respawn duels are instantaneously fair (AAA Shoot-to-Break rule).
+   */
+  public breakSpawnProtection(peerId: number): void {
+    const p = this.players.get(peerId);
+    if (!p || !p.alive) return;
+    p.spawnInvulnUntilMs = 0;
+  }
+
+  /** Records a 20 Hz telemetry snapshot into the player's sorted Lag Compensation Rewind Buffer. */
   public recordPlayerTelemetry(
     peerId: number,
     syncedTsMs: number,
@@ -190,10 +211,27 @@ export class MatchAuthority {
     const p = this.players.get(peerId);
     if (!p) return;
 
+    const spec = WEAPON_SPECS_BY_ID[p.activeWeaponId] ?? WEAPON_SPECS_BY_ID[0];
     const isReloading = (postureFlags & POSTURE_FLAG_RELOADING) !== 0;
-    if (isReloading && p.reloadingUntilMs < syncedTsMs) {
-      const spec = WEAPON_SPECS_BY_ID[p.activeWeaponId] ?? WEAPON_SPECS_BY_ID[0];
-      p.reloadingUntilMs = syncedTsMs + spec.reloadMs;
+
+    // Rising-edge reload trigger ONLY (prevents mid-reload re-extension bug!)
+    if (isReloading && !p.wasReloading) {
+      p.reloadingUntilMs = Math.max(p.reloadingUntilMs, syncedTsMs + spec.reloadMs);
+    } else if (!isReloading && p.wasReloading) {
+      // Falling-edge reload completion -> refill magazine cleanly when reload window elapsed
+      if (p.reloadingUntilMs > 0 && syncedTsMs >= p.reloadingUntilMs - 160) {
+        p.ammoByWeapon[spec.id] = spec.maxAmmo;
+        p.reloadingUntilMs = 0;
+      }
+    } else if (p.reloadingUntilMs > 0 && syncedTsMs >= p.reloadingUntilMs) {
+      p.ammoByWeapon[spec.id] = spec.maxAmmo;
+      p.reloadingUntilMs = 0;
+    }
+    p.wasReloading = isReloading;
+
+    // Shoot-to-break spawn shield if player is firing
+    if (p.alive && (postureFlags & POSTURE_FLAG_FIRING) !== 0 && p.spawnInvulnUntilMs > 0) {
+      p.spawnInvulnUntilMs = 0;
     }
 
     this.pushRewindSnapshot(p, {
@@ -213,6 +251,7 @@ export class MatchAuthority {
     const spec = WEAPON_SPECS_BY_ID[weaponId] ?? WEAPON_SPECS_BY_ID[0];
     p.activeWeaponId = spec.id;
     p.reloadingUntilMs = nowMs + spec.reloadMs;
+    p.wasReloading = true;
   }
 
   /** Validates and applies a PKT_SHOT_EVENT on the authoritative Host. */
@@ -258,17 +297,21 @@ export class MatchAuthority {
           hostNowMs,
           RES_MODE_REJECTED_ANTICHEAT,
           'Timestamp retroattivo fuori finestra (>1.5s)',
+          HIT_FLAG_RESYNC_CLOCK,
         );
       }
     } else if (Math.abs(ageMs) > this.config.maxTimestampDriftMs) {
       shooter.antiCheatViolations++;
+      // Signal client to trigger immediate 4-ping ClockSync resync burst when drift < 4s (OS pause)
+      const resyncFlag = Math.abs(ageMs) < 4000 ? HIT_FLAG_RESYNC_CLOCK : 0;
       return this.rejectShot(
         shooter,
         victim,
         pkt,
         hostNowMs,
         RES_MODE_REJECTED_ANTICHEAT,
-        'Drift timestamp anomalo (anti-replay)',
+        'Drift timestamp anomalo (resync orologio)',
+        resyncFlag,
       );
     }
 
@@ -290,16 +333,22 @@ export class MatchAuthority {
       );
     }
 
-    // 3. Weapon fire-rate & ammo anti-cheat check
+    // Shoot-to-Break: alive shooter pulling the trigger immediately drops their own spawn shield!
+    if (shooter.spawnInvulnUntilMs > 0) {
+      shooter.spawnInvulnUntilMs = 0;
+    }
+
+    // 3. Weapon fire-rate & ammo anti-cheat check (NON-DESTRUCTIVE until validated!)
     const spec = WEAPON_SPECS_BY_ID[pkt.weaponId];
     if (!spec) {
       shooter.antiCheatViolations++;
       return this.rejectShot(shooter, victim, pkt, hostNowMs, RES_MODE_REJECTED_ANTICHEAT, 'Arma non valida');
     }
 
+    const prevShotTsMs = shooter.lastShotTsMs;
     if (!isRetroactive) {
       const minIntervalMs = spec.cooldownMs * 0.85;
-      if (pkt.clientShotTs - shooter.lastShotTsMs < minIntervalMs) {
+      if (pkt.clientShotTs - prevShotTsMs < minIntervalMs) {
         shooter.antiCheatViolations++;
         return this.rejectShot(
           shooter,
@@ -307,10 +356,9 @@ export class MatchAuthority {
           pkt,
           hostNowMs,
           RES_MODE_REJECTED_ANTICHEAT,
-          `Rate-limit violato (${Math.round(pkt.clientShotTs - shooter.lastShotTsMs)}ms < ${Math.round(minIntervalMs)}ms)`,
+          `Rate-limit violato (${Math.round(pkt.clientShotTs - prevShotTsMs)}ms < ${Math.round(minIntervalMs)}ms)`,
         );
       }
-      shooter.lastShotTsMs = pkt.clientShotTs;
     }
 
     shooter.activeWeaponId = spec.id;
@@ -319,12 +367,12 @@ export class MatchAuthority {
       shooter.reloadingUntilMs = 0;
     }
 
+    let nextAmmo = shooter.ammoByWeapon[spec.id] ?? spec.maxAmmo;
     if (spec.loadout !== 'hands') {
-      const curAmmo = shooter.ammoByWeapon[spec.id] ?? spec.maxAmmo;
-      if (curAmmo <= 0) {
-        // Allow seamless reload completion if enough reload time elapsed since last fire
-        if (evalTsMs - shooter.lastShotTsMs >= spec.reloadMs * 0.85) {
-          shooter.ammoByWeapon[spec.id] = spec.maxAmmo - 1;
+      if (nextAmmo <= 0) {
+        // Now reachable because prevShotTsMs was saved BEFORE overwriting shooter.lastShotTsMs!
+        if (evalTsMs - prevShotTsMs >= spec.reloadMs * 0.85) {
+          nextAmmo = spec.maxAmmo - 1;
         } else {
           shooter.antiCheatViolations++;
           return this.rejectShot(
@@ -337,10 +385,7 @@ export class MatchAuthority {
           );
         }
       } else {
-        shooter.ammoByWeapon[spec.id] = curAmmo - 1;
-        if (shooter.ammoByWeapon[spec.id] === 0) {
-          shooter.reloadingUntilMs = evalTsMs + spec.reloadMs;
-        }
+        nextAmmo = nextAmmo - 1;
       }
     }
 
@@ -357,7 +402,7 @@ export class MatchAuthority {
       );
     }
 
-    // 5. Lag-Rewind Victim Alive & Spawn Protection Check
+    // 5. Lag-Rewind Victim Alive & Dynamic Spawn Protection Check
     const victimSnap = this.sampleRewindState(victim, evalTsMs);
     if (!victimSnap.alive) {
       return this.rejectShot(
@@ -365,8 +410,8 @@ export class MatchAuthority {
         victim,
         pkt,
         hostNowMs,
-        RES_MODE_REJECTED_ANTICHEAT,
-        'Vittima già eliminata (Lag-Rewind check)',
+        RES_MODE_REJECTED_VICTIM_DEAD,
+        'Avversario in respawn',
       );
     }
     if (victimSnap.spawnInvuln) {
@@ -375,12 +420,23 @@ export class MatchAuthority {
         victim,
         pkt,
         hostNowMs,
-        RES_MODE_REJECTED_ANTICHEAT,
+        RES_MODE_REJECTED_SPAWN_SHIELD,
         'Vittima in protezione spawn',
       );
     }
 
-    // 6. Server-Authoritative Damage Computation (never trust raw client damage!)
+    // Commit shooter fire-rate & ammo ONLY once all validation gates pass!
+    if (!isRetroactive) {
+      shooter.lastShotTsMs = pkt.clientShotTs;
+    }
+    if (spec.loadout !== 'hands') {
+      shooter.ammoByWeapon[spec.id] = nextAmmo;
+      if (nextAmmo === 0) {
+        shooter.reloadingUntilMs = evalTsMs + spec.reloadMs;
+      }
+    }
+
+    // 6. Server-Authoritative Damage Computation
     const dmg = Math.round(spec.damage * ZONE_MULTIPLIERS[hitZone]);
     victim.hp = Math.max(0, victim.hp - dmg);
 
@@ -390,6 +446,7 @@ export class MatchAuthority {
       victim.deaths++;
       shooter.score++;
       victim.respawnAtMs = hostNowMs + this.config.respawnDelayMs;
+      victim.spawnInvulnUntilMs = 0;
       matchFlags |= HIT_FLAG_ELIMINATED;
 
       this.pushRewindSnapshot(victim, {
@@ -408,7 +465,6 @@ export class MatchAuthority {
       }
     }
 
-    // Directional incoming angle relative to victim's facing direction (0°=front, 90°=right, 180°=back, 270°=left)
     const incomingAngleDeg = (((pkt.aimHeadingDeg + 180 - victimSnap.headingDeg) % 360) + 360) % 360;
 
     const confirmPacket: Omit<HitConfirmPacket, 'type'> = {
@@ -448,6 +504,7 @@ export class MatchAuthority {
         p.respawnAtMs = 0;
         p.spawnInvulnUntilMs = hostNowMs + this.config.spawnInvulnMs;
         p.reloadingUntilMs = 0;
+        p.wasReloading = false;
         p.ammoByWeapon[0] = WEAPON_SPECS_BY_ID[0].maxAmmo;
         p.ammoByWeapon[1] = WEAPON_SPECS_BY_ID[1].maxAmmo;
         p.ammoByWeapon[2] = WEAPON_SPECS_BY_ID[2].maxAmmo;
@@ -462,7 +519,6 @@ export class MatchAuthority {
           crouching: false,
         });
 
-        // Find opponent score for clean sync
         const other = Array.from(this.players.values()).find((x) => x.peerId !== p.peerId);
         events.push({
           shooterId: other?.peerId ?? p.peerId,
@@ -486,6 +542,47 @@ export class MatchAuthority {
     return events;
   }
 
+  /** Builds a 24-byte authoritative State Sync heartbeat packet for 2 Hz reconciliation across both peers. */
+  public buildStateSyncPacket(hostPeerId: number, hostNowMs: number): Omit<StateSyncPacket, 'type'> | null {
+    const host = this.players.get(hostPeerId);
+    if (!host) return null;
+    const guest = Array.from(this.players.values()).find((p) => p.peerId !== hostPeerId) ?? null;
+
+    const hostRespawnLeftMs =
+      !host.alive && host.respawnAtMs > hostNowMs ? Math.round(host.respawnAtMs - hostNowMs) : 0;
+    const guestRespawnLeftMs =
+      guest && !guest.alive && guest.respawnAtMs > hostNowMs
+        ? Math.round(guest.respawnAtMs - hostNowMs)
+        : 0;
+
+    const hostInvulnLeftMs =
+      host.alive && host.spawnInvulnUntilMs > hostNowMs
+        ? Math.round(host.spawnInvulnUntilMs - hostNowMs)
+        : 0;
+    const guestInvulnLeftMs =
+      guest && guest.alive && guest.spawnInvulnUntilMs > hostNowMs
+        ? Math.round(guest.spawnInvulnUntilMs - hostNowMs)
+        : 0;
+
+    return {
+      hostPeerId: host.peerId,
+      guestPeerId: guest?.peerId ?? 0,
+      hostHp: host.hp,
+      guestHp: guest?.hp ?? this.config.maxHp,
+      hostAlive: host.alive,
+      guestAlive: guest?.alive ?? true,
+      hostScore: host.score,
+      guestScore: guest?.score ?? 0,
+      hostRespawnLeftMs,
+      guestRespawnLeftMs,
+      hostInvulnLeftMs,
+      guestInvulnLeftMs,
+      matchOver: this.matchOver,
+      winnerPeerId: this.winnerPeerId ?? 0,
+      serverTs: hostNowMs >>> 0,
+    };
+  }
+
   /** Resets match scores & restores all players for an instant rematch. */
   public resetMatch(hostNowMs: number): Omit<HitConfirmPacket, 'type'> {
     this.matchOver = false;
@@ -501,6 +598,7 @@ export class MatchAuthority {
       p.score = 0;
       p.deaths = 0;
       p.reloadingUntilMs = 0;
+      p.wasReloading = false;
       p.lastShotTsMs = -10000;
       p.ammoByWeapon[0] = WEAPON_SPECS_BY_ID[0].maxAmmo;
       p.ammoByWeapon[1] = WEAPON_SPECS_BY_ID[1].maxAmmo;
@@ -536,20 +634,25 @@ export class MatchAuthority {
     };
   }
 
+  /**
+   * Samples player's state at `targetTsMs`.
+   * CRITICAL FIX: ALWAYS evaluates `spawnInvuln` dynamically against `targetTsMs < player.spawnInvulnUntilMs`
+   * (never trusts a stale `spawnInvuln: true` boolean frozen in an old snapshot!).
+   */
   public sampleRewindState(player: PlayerMatchState, targetTsMs: number): PlayerRewindSnapshot {
+    const dynamicInvuln = player.spawnInvulnUntilMs > 0 && targetTsMs < player.spawnInvulnUntilMs;
     const hist = player.rewindHistory;
     if (hist.length === 0) {
       return {
         tsMs: targetTsMs,
         alive: player.alive,
-        spawnInvuln: targetTsMs < player.spawnInvulnUntilMs,
+        spawnInvuln: dynamicInvuln,
         headingDeg: 0,
         pitchDeg: 0,
         crouching: false,
       };
     }
 
-    // Find latest snapshot with tsMs <= targetTsMs
     let best = hist[0];
     for (let i = hist.length - 1; i >= 0; i--) {
       if (hist[i].tsMs <= targetTsMs) {
@@ -557,14 +660,34 @@ export class MatchAuthority {
         break;
       }
     }
-    return best;
+
+    return {
+      ...best,
+      spawnInvuln: dynamicInvuln,
+    };
   }
 
+  /** Maintains strictly monotonic chronological `tsMs` order even when UDP datagrams arrive out of order. */
   private pushRewindSnapshot(player: PlayerMatchState, snap: PlayerRewindSnapshot): void {
-    player.rewindHistory.push(snap);
-    const cutoff = snap.tsMs - REWIND_RETENTION_MS;
-    while (player.rewindHistory.length > 2 && player.rewindHistory[0].tsMs < cutoff) {
-      player.rewindHistory.shift();
+    const hist = player.rewindHistory;
+    if (hist.length === 0 || snap.tsMs >= hist[hist.length - 1].tsMs) {
+      hist.push(snap);
+    } else {
+      const newestTs = hist[hist.length - 1].tsMs;
+      if (snap.tsMs < newestTs - REWIND_RETENTION_MS) {
+        return; // Discard very stale out-of-order datagram
+      }
+      let insertIdx = hist.length - 1;
+      while (insertIdx > 0 && hist[insertIdx - 1].tsMs > snap.tsMs) {
+        insertIdx--;
+      }
+      hist.splice(insertIdx, 0, snap);
+    }
+
+    const latestTs = hist[hist.length - 1].tsMs;
+    const cutoff = latestTs - REWIND_RETENTION_MS;
+    while (hist.length > 2 && hist[0].tsMs < cutoff) {
+      hist.shift();
     }
   }
 
@@ -575,6 +698,7 @@ export class MatchAuthority {
     hostNowMs: number,
     resMode: number,
     reason: string,
+    extraFlags = 0,
   ): ShotValidationOutcome {
     const confirmPacket: Omit<HitConfirmPacket, 'type'> = {
       shooterId: shooter.peerId,
@@ -589,7 +713,7 @@ export class MatchAuthority {
       stateHash: this.computeStateHash(),
       shooterScore: shooter.score,
       victimScore: victim.score,
-      matchFlags: this.matchOver ? HIT_FLAG_MATCH_OVER : 0,
+      matchFlags: (this.matchOver ? HIT_FLAG_MATCH_OVER : 0) | extraFlags,
       incomingAngleDeg: 0,
     };
 

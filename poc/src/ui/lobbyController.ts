@@ -3,6 +3,7 @@ import QRCode from 'qrcode';
 export interface LobbyCallbacks {
   onCreateRoom: (callsign: string) => Promise<void>;
   onJoinRoom: (roomCode: string, callsign: string) => Promise<void>;
+  onStartSoloPractice: (callsign: string) => Promise<void>;
   onEnterArena: () => void;
   onCancelRoom: () => void;
   onCloseLobby: () => void;
@@ -24,6 +25,7 @@ export class LobbyController {
   private roomInputEl = document.getElementById('lobby-room-input') as HTMLInputElement;
   private createBtnEl = document.getElementById('btn-lobby-create') as HTMLButtonElement;
   private joinBtnEl = document.getElementById('btn-lobby-join') as HTMLButtonElement;
+  private soloBtnEl = document.getElementById('btn-lobby-solo') as HTMLButtonElement | null;
   private closeBtnEl = document.getElementById('btn-lobby-close') as HTMLButtonElement;
   private inviteBannerEl = document.getElementById('lobby-invite-banner') as HTMLElement;
   private inviteTextEl = document.getElementById('lobby-invite-text') as HTMLElement;
@@ -68,6 +70,7 @@ export class LobbyController {
     this.busy = busy;
     if (this.createBtnEl) this.createBtnEl.disabled = busy;
     if (this.joinBtnEl) this.joinBtnEl.disabled = busy;
+    if (this.soloBtnEl) this.soloBtnEl.disabled = busy;
     this.statusEl?.classList.toggle('is-busy', busy);
   }
 
@@ -189,6 +192,15 @@ export class LobbyController {
       this.setStatus(`Attivazione fotocamera & connessione a ${code}...`);
       void this.callbacks.onJoinRoom(code, this.getCallsign()).finally(() => {
         if (!this.roomActive) this.setBusy(false);
+      });
+    });
+
+    this.soloBtnEl?.addEventListener('click', () => {
+      if (this.busy) return;
+      this.setBusy(true);
+      this.setStatus('Avvio Arena Allenamento Solo (AI live)...');
+      void this.callbacks.onStartSoloPractice(this.getCallsign()).finally(() => {
+        this.setBusy(false);
       });
     });
 
