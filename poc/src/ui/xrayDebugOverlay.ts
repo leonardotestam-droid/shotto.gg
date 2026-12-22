@@ -13,6 +13,7 @@ export interface XrayTelemetrySnapshot {
   zmifSummary: string;
   lastShotSummary: string;
   soloMode: boolean;
+  imuActive?: boolean;
 }
 
 export interface XrayRenderContext {
@@ -107,8 +108,9 @@ export class XrayDebugOverlay {
         .replace('_RELAY', '')
         .replace('CONNECTING', 'WAIT');
       const netTxt = t.soloMode ? 'SOLO' : `RTT: ${Math.round(t.rttMs)} ms (${shortIce})`;
+      const imuTxt = t.imuActive === false ? 'NO-IMU' : 'IMU';
       this.pillEl.textContent =
-        `CV: ${t.cvHz.toFixed(0)} Hz (${Math.round(t.cvMs)} ms) · ${shortProvider} ${t.inputSize} · ${netTxt}\nZ-MIF: ${t.zmifSummary} · Ultimo: ${t.lastShotSummary}`;
+        `CV: ${t.cvHz.toFixed(0)} Hz (${Math.round(t.cvMs)} ms) · ${shortProvider} ${t.inputSize} · ${imuTxt} · ${netTxt}\nZ-MIF: ${t.zmifSummary} · Ultimo: ${t.lastShotSummary}`;
     }
 
     if (!this.ctx || !this.canvas) return;
@@ -123,6 +125,7 @@ export class XrayDebugOverlay {
     const fovDeg = estimateVerticalFovDeg(aspect);
 
     for (const target of rc.targets) {
+      if (target.missedFrames > 0) continue;
       const refTs = target.captureTsMs ?? target.lastCvTimestampMs;
       const dtSec = Math.min(0.22, Math.max(0, (nowMs - refTs) / 1000));
       const [dP, dY, dR] = getGyroDelta(refTs, nowMs);

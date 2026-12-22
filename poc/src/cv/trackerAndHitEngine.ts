@@ -936,9 +936,15 @@ export function evaluateShotOnReticle(params: EvaluateShotParams): HitEvaluation
     null;
 
   for (const target of targets) {
-    // Use exact capture timestamp (up to 220ms horizon for 6-12Hz mobile WASM!)
+    // ZERO GHOST HITS RULE: A track NOT observed in the latest real camera CV frame (`missedFrames > 0`)
+    // is retained for 1 frame solely for Z-MIF trackId continuity — NEVER hittable on an empty wall!
+    if (target.missedFrames > 0) continue;
+
+    // Use exact capture timestamp; hard-expire prehistoric frozen CV frames (> 900 ms) so ghosts never linger!
     const refTsMs = target.captureTsMs ?? target.lastCvTimestampMs;
-    const dtSec = Math.min(0.22, Math.max(0, (nowMs - refTsMs) / 1000));
+    const ageMs = Math.max(0, nowMs - refTsMs);
+    if (ageMs > 900) continue;
+    const dtSec = Math.min(0.22, ageMs / 1000);
 
     let H;
     if (getGyroDelta) {
@@ -1272,11 +1278,22 @@ export class EgoCompensatedTracker {
       if (bestIdx !== -1) {
         matchedDet.add(bestIdx);
         updatedTracks.push(mergeMatchedTrack(prev, detections[bestIdx]));
-      } else if (prev.missedFrames < 2) {
-        updatedTracks.push({
-          ...prev,
-          missedFrames: prev.missedFrames + 1,
-        });
+      } else if (prev.missedFrames < 1) {
+        // Keep for at most 1 CV cycle strictly for Z-MIF trackId continuity (non-hittable via missedFrames > 0),
+        // and drop immediately if ego-motion already rotated the track off-screen!
+        const offScreen =
+          predBox.x + predBox.w < 0.02 ||
+          predBox.x > 0.98 ||
+          predBox.y + predBox.h < 0.02 ||
+          predBox.y > 0.98;
+        if (!offScreen) {
+          updatedTracks.push({
+            ...prev,
+            bbox: predBox,
+            center: [predBox.x + predBox.w * 0.5, predBox.y + predBox.h * 0.5],
+            missedFrames: prev.missedFrames + 1,
+          });
+        }
       }
     }
 

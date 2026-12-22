@@ -1,6 +1,7 @@
 import './styles.css';
 import { TactileAudioEngine, type LoadoutType } from './audio/tactileAudio';
 import { lab6ToReidHash8 } from './cv/appearanceReid';
+import { SceneCoherencyGuard } from './cv/sceneCoherencyGuard';
 import { AdaptiveThermalGovernor } from './cv/thermalGovernor';
 import {
   EgoCompensatedTracker,
@@ -181,6 +182,7 @@ class ArFpsDuelApp {
   private xrayOverlay: XrayDebugOverlay;
   private yoloEngine = new YoloWebGpuEngine();
   private tracker = new EgoCompensatedTracker();
+  private sceneGuard = new SceneCoherencyGuard();
   private governor = new AdaptiveThermalGovernor();
   private imu = new ImuController();
   private audio = new TactileAudioEngine();
@@ -1077,11 +1079,13 @@ class ArFpsDuelApp {
     if (this.launchPromise) return this.launchPromise;
 
     this.markArenaActive(true);
-    const camPromise = this.startCameraStream();
+    // CRITICAL iOS SAFARI ORDER: invoke DeviceMotionEvent.requestPermission() FIRST synchronously
+    // inside the user gesture stack BEFORE getUserMedia consumes transient activation!
     const imuPromise = this.imu.requestPermissionsAndStart().catch(() => ({
       imuGranted: false,
       wakeLockActive: false,
     }));
+    const camPromise = this.startCameraStream();
     const gpuPromise = acquireNativeWebGpuDevice({
       safeMode: this.safeMode,
       forceWebGpu: this.forceWebGpuFlag,
@@ -1095,6 +1099,7 @@ class ArFpsDuelApp {
         const [camOk, , gpuInit] = await Promise.all([camPromise, imuPromise, gpuPromise]);
         this.sharedDevice = gpuInit.sharedDevice;
         this.tracker.reset();
+        this.sceneGuard.reset();
         this.targets = [];
         this.governor.reset();
         this.imu.resetGyroDeltaSinceCv();
@@ -1343,6 +1348,7 @@ class ArFpsDuelApp {
     }
 
     const now = performance.now();
+    this.imu.retryPermissionFromGesture();
     const spec = LOADOUT_SPECS[this.loadout];
     if (now < this.reloadingUntilMs || now - this.lastShotMs < spec.cooldownMs) return;
 
@@ -1388,9 +1394,19 @@ class ArFpsDuelApp {
       return;
     }
 
+    // Live 24x24 video scene-coherency guard (instantaneous < 16 ms empty-wall rejection even if gyro is off!)
+    const sceneCheck = this.sceneGuard.checkLive(
+      this.videoEl,
+      this.activeCropUv,
+      now,
+      this.imu.isSensorActive(),
+      true,
+    );
+    const evalTargets = sceneCheck.coherent ? this.targets : [];
+
     const evalRes = evaluateShotOnReticle({
       reticleUV,
-      targets: this.targets,
+      targets: evalTargets,
       nowMs: now,
       aspect: cr.cvAspect,
       imu: imuSample,
@@ -2034,6 +2050,21 @@ class ArFpsDuelApp {
       return;
     }
 
+    // Live scene-coherency check cancels stale reticle lock in 1 frame when panning off onto an empty wall!
+    const sceneCheck = this.sceneGuard.checkLive(
+      this.videoEl,
+      this.activeCropUv,
+      nowMs,
+      this.imu.isSensorActive(),
+      false,
+    );
+    if (!sceneCheck.coherent) {
+      this.edgeGlow.setAimState('MISS', false);
+      this.weaponScene.setAimLockHint('MISS', false);
+      this.applyReticleVisualState('neutral', nowMs);
+      return;
+    }
+
     const reticleUV = this.getReticleCvUV();
     const cr = this.getCurrentCvRect();
     const preview = evaluateShotOnReticle({
@@ -2314,6 +2345,7 @@ class ArFpsDuelApp {
               ? 240
               : 320;
 
+        const pendingSceneSnap = this.sceneGuard.capturePendingSnapshot(this.videoEl, cropUv);
         void this.yoloEngine
           .runFrame(this.videoEl, {
             runPose: !this.isMobile && gov.enablePose,
@@ -2334,6 +2366,7 @@ class ArFpsDuelApp {
             const prevCaptureTs = this.lastCvCaptureTsMs || res.captureTsMs;
             this.lastCvCaptureTsMs = res.captureTsMs;
             this.activeCropUv = res.cropUv;
+            this.sceneGuard.commitReference(pendingSceneSnap, res.captureTsMs);
 
             const gyroDelta = this.imu.integrateGyroBetween(prevCaptureTs, res.captureTsMs);
             const curImu = this.imu.peekSample();
@@ -2386,6 +2419,7 @@ class ArFpsDuelApp {
             zmifSummary,
             lastShotSummary: this.lastShotReason,
             soloMode: this.soloPracticeMode,
+            imuActive: this.imu.isSensorActive(),
           },
         });
       }

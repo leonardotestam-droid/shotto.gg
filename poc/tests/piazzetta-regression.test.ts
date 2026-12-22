@@ -6,6 +6,11 @@ import {
   estimateVerticalFovDeg,
 } from '../src/cv/homography';
 import {
+  SCENE_RGB_LEN,
+  computeSceneCoherency,
+} from '../src/cv/sceneCoherencyGuard';
+import {
+  EgoCompensatedTracker,
   analyzeMaskOcclusion,
   classifyAnatomicalZoneFromMask,
   evaluateShotOnReticle,
@@ -833,5 +838,110 @@ describe('Piazzetta Regression Gate — All 7 Real-World Field Guarantees', () =
     );
     expect(afterReload.accepted).toBe(true);
     expect(afterReload.confirmPacket!.dmg).toBe(56);
+  });
+
+  it('Test 9 (Zero Ghost Hits When Looking Away): empty-wall pan cancels hits immediately across tracker, 60-deg gyro & zero-gyro scene guard', () => {
+    // 1. Tracker Ghost Rule: friend on sofa in frame 1 -> pan to empty wall in frame 2 (0 detections)
+    //    Even while trackId is retained 1 frame for Z-MIF continuity, `missedFrames > 0` MUST NEVER register a hit!
+    const tracker = new EgoCompensatedTracker();
+    const mask = makeStandingHumanMask(90, 160, 0.50, 0.18, 0.86);
+    const bbox = { x: 0.35, y: 0.18, w: 0.30, h: 0.68 };
+    const frame1 = tracker.update(
+      [
+        {
+          id: 1,
+          score: 0.92,
+          bbox,
+          mask,
+          maskCoverageRatio: 0.85,
+          keypoints: null,
+          estDistanceM: 1.8,
+          isPartiallyOccluded: false,
+        },
+      ],
+      ZERO_IMU,
+      9 / 16,
+      1000,
+      { captureTsMs: 1000 },
+    );
+    expect(frame1).toHaveLength(1);
+    expect(
+      evaluateShotOnReticle({
+        reticleUV: [0.5, 0.5],
+        targets: frame1,
+        nowMs: 1050,
+        aspect: 9 / 16,
+        imu: ZERO_IMU,
+        frameWidthPx: 390,
+        frameHeightPx: 844,
+      }).hit,
+    ).toBe(true);
+
+    // Frame 2: YOLO sees empty wall -> 0 detections
+    const frame2 = tracker.update([], ZERO_IMU, 9 / 16, 1350, { captureTsMs: 1350 });
+    const shotOnWallAfterCv = evaluateShotOnReticle({
+      reticleUV: [0.5, 0.5],
+      targets: frame2,
+      nowMs: 1400,
+      aspect: 9 / 16,
+      imu: ZERO_IMU,
+      frameWidthPx: 390,
+      frameHeightPx: 844,
+    });
+    expect(shotOnWallAfterCv.hit).toBe(false);
+    expect(shotOnWallAfterCv.hitZone).toBe('MISS');
+
+    // 2. Large 60-deg pan while CV frame is STILL mid-inference (before frame 2 returns):
+    //    Gyro ring buffer MUST NOT clamp at 22 deg or snap back after 450 ms -> MUST sweep close-up mask off reticle!
+    const imu = new ImuController();
+    // Pan right at 240 deg/s for 250 ms (= 60 deg total turn!), then hold still on wall for 500 ms
+    const yawRateRad = (240 * Math.PI) / 180;
+    for (let t = 1000; t <= 1250; t += 16) {
+      imu.pushGyroSample(t, 0, yawRateRad, 0);
+    }
+    for (let t = 1266; t <= 1750; t += 16) {
+      imu.pushGyroSample(t, 0, 0, 0);
+    }
+    // Check BOTH during/right after flick (1260ms) AND 650ms later while holding still on the wall (1650ms)!
+    for (const testNow of [1260, 1650]) {
+      const shotDuringWall = evaluateShotOnReticle({
+        reticleUV: [0.5, 0.5],
+        targets: frame1,
+        nowMs: testNow,
+        aspect: 9 / 16,
+        imu: ZERO_IMU,
+        frameWidthPx: 390,
+        frameHeightPx: 844,
+        getGyroDelta: (fromTs, toTs) => imu.integrateGyroBetween(fromTs, toTs),
+      });
+      expect(shotDuringWall.hit).toBe(false);
+      expect(shotDuringWall.hitZone).toBe('MISS');
+    }
+
+    // 3. Zero-Gyro Fallback (`SceneCoherencyGuard`): flick from dark hoodie/sofa to bright beige wall without gyro!
+    const friendScene = new Uint8Array(SCENE_RGB_LEN);
+    const slightMoveScene = new Uint8Array(SCENE_RGB_LEN);
+    const emptyWallScene = new Uint8Array(SCENE_RGB_LEN);
+    for (let i = 0; i < SCENE_RGB_LEN; i += 3) {
+      // Dark indoor sofa + dark jacket person
+      friendScene[i] = 36;
+      friendScene[i + 1] = 32;
+      friendScene[i + 2] = 30;
+      // Same scene with minor hand micro-tremor (+5 RGB noise)
+      slightMoveScene[i] = 41;
+      slightMoveScene[i + 1] = 37;
+      slightMoveScene[i + 2] = 34;
+      // Bright uniform beige wall
+      emptyWallScene[i] = 195;
+      emptyWallScene[i + 1] = 178;
+      emptyWallScene[i + 2] = 152;
+    }
+
+    // Slight hand tremor keeps lock 100% coherent (zero false drops!)
+    expect(computeSceneCoherency(friendScene, slightMoveScene, 120, false).coherent).toBe(true);
+    // Panning to empty wall invalidates stale mask immediately (even with gyro OFF!)
+    const wallCheck = computeSceneCoherency(friendScene, emptyWallScene, 80, false);
+    expect(wallCheck.coherent).toBe(false);
+    expect(wallCheck.globalMad).toBeGreaterThan(100);
   });
 });

@@ -14,8 +14,12 @@ interface WebkitDeviceOrientationEvent extends DeviceOrientationEvent {
   webkitCompassHeading?: number;
 }
 
-/** Maximum single-window gyro warp clamp (~22 deg) so stale CV frames never throw masks off-screen. */
-export const MAX_GYRO_INTEGRATION_RAD = (22 * Math.PI) / 180;
+/**
+ * Maximum single-window gyro warp clamp (75 deg).
+ * A close-up opponent at 1.5m spans 45-55 deg of FoV, so clamping at 75 deg ensures rapid pan-away
+ * sweeps stale masks 100% off the center reticle within 1 frame (< 16 ms) before YOLO finishes!
+ */
+export const MAX_GYRO_INTEGRATION_RAD = (75 * Math.PI) / 180;
 
 /**
  * Physically exact W3C `DeviceMotionEvent.rotationRate` axis remapping into right-handed camera-local frame:
@@ -66,8 +70,8 @@ export function remapGyroToCameraAxes(
   return [clean(rawBetaRad), clean(-rawGammaRad), clean(-rawAlphaRad)];
 }
 
-/** Ring buffer capacity: 48 samples @ 60 Hz covers ~800 ms (well above 450 ms CV+network horizon). */
-const GYRO_RING_CAPACITY = 48;
+/** Ring buffer capacity: 96 samples @ 60 Hz covers ~1.6 s (never snaps stale CV frames back to [0,0,0]!). */
+const GYRO_RING_CAPACITY = 96;
 
 /**
  * Unified 60 Hz IMU + Timed Inertial Ring Buffer + Orientation-Aware Gyro Integrator + Compass + Wake Lock.
@@ -94,6 +98,8 @@ export class ImuController {
 
   private isIos = /iPhone|iPad|iPod/i.test(typeof navigator !== 'undefined' ? navigator.userAgent : '');
   private permissionGranted = false;
+  private motionDeniedExplicitly = false;
+  private listenersAttached = false;
   private sensorActive = false;
   private wakeLock: WakeLockSentinel | null = null;
 
@@ -173,8 +179,8 @@ export class ImuController {
       return [0, 0, 0];
     }
 
-    // Clamp integration span to the latest 450 ms window
-    const clampedFrom = Math.max(fromTsMs, toTsMs - 450);
+    // Clamp integration span to the latest 1200 ms window (covers even slow 3 Hz iOS WASM frames without snapping back!)
+    const clampedFrom = Math.max(fromTsMs, toTsMs - 1200);
     const count = this.gyroRingCount;
     const oldestSlot =
       count < GYRO_RING_CAPACITY ? 0 : this.gyroRingCursor;
@@ -265,38 +271,86 @@ export class ImuController {
   }
 
   public async requestPermissionsAndStart(): Promise<{ imuGranted: boolean; wakeLockActive: boolean }> {
-    let imuGranted = true;
+    // CRITICAL iOS SAFARI FIX:
+    // Both DeviceMotionEvent.requestPermission() and DeviceOrientationEvent.requestPermission()
+    // MUST be invoked synchronously inside the user-gesture call stack BEFORE any `await`,
+    // and handled independently so a DeviceOrientation rejection NEVER sabotages devicemotion!
+    let motionReq: Promise<PermissionStateIOS> | null = null;
+    let orientReq: Promise<PermissionStateIOS> | null = null;
 
-    try {
-      const dm = DeviceMotionEvent as unknown as DeviceMotionEventIOS;
-      if (typeof dm !== 'undefined' && typeof dm.requestPermission === 'function') {
-        const res = await dm.requestPermission();
-        imuGranted = res === 'granted';
+    const dm =
+      typeof DeviceMotionEvent !== 'undefined'
+        ? (DeviceMotionEvent as unknown as DeviceMotionEventIOS)
+        : undefined;
+    if (dm && typeof dm.requestPermission === 'function') {
+      try {
+        motionReq = dm.requestPermission();
+      } catch {
+        motionReq = Promise.resolve('denied');
       }
-      const doEv = DeviceOrientationEvent as unknown as DeviceOrientationEventIOS;
-      if (typeof doEv !== 'undefined' && typeof doEv.requestPermission === 'function') {
-        const res = await doEv.requestPermission();
-        imuGranted = imuGranted && res === 'granted';
-      }
-    } catch {
-      imuGranted = false;
     }
 
-    this.permissionGranted = imuGranted;
-
-    if (imuGranted) {
-      window.addEventListener('devicemotion', this.onMotionBound, { passive: true });
-      window.addEventListener('deviceorientationabsolute', this.onOrientationBound as EventListener, {
-        passive: true,
-      });
-      window.addEventListener('deviceorientation', this.onOrientationBound, { passive: true });
+    const doEv =
+      typeof DeviceOrientationEvent !== 'undefined'
+        ? (DeviceOrientationEvent as unknown as DeviceOrientationEventIOS)
+        : undefined;
+    if (doEv && typeof doEv.requestPermission === 'function') {
+      try {
+        orientReq = doEv.requestPermission();
+      } catch {
+        orientReq = Promise.resolve('denied');
+      }
     }
 
-    window.addEventListener('mousemove', this.onMouseMoveBound, { passive: true });
-    document.addEventListener('visibilitychange', this.onVisibilityBound);
+    let motionGranted = true;
+    if (motionReq) {
+      try {
+        const res = await motionReq;
+        motionGranted = res === 'granted';
+        if (res === 'denied') this.motionDeniedExplicitly = true;
+      } catch {
+        motionGranted = false;
+      }
+    }
+
+    let orientGranted = true;
+    if (orientReq) {
+      try {
+        const res = await orientReq;
+        orientGranted = res === 'granted';
+      } catch {
+        orientGranted = false;
+      }
+    }
+
+    this.permissionGranted = motionGranted;
+
+    if (!this.listenersAttached) {
+      if (motionGranted) {
+        window.addEventListener('devicemotion', this.onMotionBound, { passive: true });
+      }
+      if (orientGranted || motionGranted) {
+        window.addEventListener('deviceorientationabsolute', this.onOrientationBound as EventListener, {
+          passive: true,
+        });
+        window.addEventListener('deviceorientation', this.onOrientationBound, { passive: true });
+      }
+      window.addEventListener('mousemove', this.onMouseMoveBound, { passive: true });
+      document.addEventListener('visibilitychange', this.onVisibilityBound);
+      this.listenersAttached = motionGranted;
+    }
 
     const wakeLockActive = await this.acquireWakeLock();
     return { imuGranted: this.permissionGranted, wakeLockActive };
+  }
+
+  /**
+   * One-shot clean iOS Safari gesture fallback if initial motion permission wasn't granted yet
+   * (e.g. if getUserMedia consumed transient user activation before DeviceMotionEvent.requestPermission).
+   */
+  public retryPermissionFromGesture(): void {
+    if (!this.isIos || this.sensorActive || this.permissionGranted || this.motionDeniedExplicitly) return;
+    void this.requestPermissionsAndStart().catch(() => {});
   }
 
   public async acquireWakeLock(): Promise<boolean> {

@@ -8,7 +8,7 @@
  */
 
 const CACHE_STATIC = 'shotto-static-v2';
-const CACHE_SHELL = 'shotto-shell-v3';
+const CACHE_SHELL = 'shotto-shell-v4';
 
 const CACHE_FIRST_PREFIXES = ['/models/', '/ort-rt/', '/assets/weapon/', '/brand/'];
 const NETWORK_ONLY_PREFIXES = ['/ws/', '/api/', '/healthz'];
