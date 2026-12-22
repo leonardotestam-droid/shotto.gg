@@ -321,7 +321,7 @@ export class WebRtcMeshTransport {
     }
   }
 
-  /** Sends 24-byte PKT_HIT_CONFIRM over `events-reliable`. */
+  /** Dual-Send 24-byte PKT_HIT_CONFIRM over Unreliable + Reliable for sub-25ms Guest damage popups (zero SCTP HOL stall). */
   public sendHitConfirm(pkt: Omit<HitConfirmPacket, 'type'>, targetPeerId?: number): void {
     const encoded = encodeHitConfirm(pkt, this.hitBuf);
     const recipients = targetPeerId
@@ -329,6 +329,7 @@ export class WebRtcMeshTransport {
       : Array.from(this.peers.values());
 
     for (const entry of recipients) {
+      this.sendBinaryOnChannel(entry.dcUnreliable, encoded);
       this.sendBinaryOnChannel(entry.dcReliable, encoded);
     }
   }

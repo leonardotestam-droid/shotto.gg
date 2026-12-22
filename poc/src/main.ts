@@ -222,6 +222,9 @@ class ArFpsDuelApp {
   private lastHeadLockTickMs = 0;
   private lastReticleVisual: ReticleVisualState = 'neutral';
   private visualQaPreviewMode: string | null = null;
+  private lastDamagePopLocalMs = 0;
+  private seenHitConfirmKeys = new Set<string>();
+  private seenHitConfirmOrder: string[] = [];
 
   // 1v1 PvP & Solo Practice Synchronized State
   private roomActive = false;
@@ -370,6 +373,9 @@ class ArFpsDuelApp {
     this.oppRespawnEndLocalMs = 0;
     this.oppInvulnEndLocalMs = 0;
     this.lastOppRespawnUiSec = -1;
+    this.lastDamagePopLocalMs = 0;
+    this.seenHitConfirmKeys.clear();
+    this.seenHitConfirmOrder = [];
   }
 
   private showTacticalToast(
@@ -460,8 +466,7 @@ class ArFpsDuelApp {
       this.hitFeedback.clear();
       this.tacticalToastEl?.classList.remove('is-visible');
     } else {
-      this.weaponScene.resize();
-      this.xrayOverlay.resize();
+      this.handleResize();
       this.dmgLowHpEl.classList.toggle(
         'active',
         !this.soloPracticeMode && this.hudState.localHp > 0 && this.hudState.localHp <= 30,
@@ -665,6 +670,9 @@ class ArFpsDuelApp {
             if ((outcome.confirmPacket.matchFlags & (HIT_FLAG_ELIMINATED | HIT_FLAG_MATCH_OVER)) !== 0) {
               this.broadcastHostStateSyncNow(localNow);
             }
+          } else {
+            // Keep Guest magazine in exact sync on Host for MISS/COVER shots too
+            this.matchAuthority.recordNonHitShot(pkt.shooterId, pkt.weaponId, pkt.shotSeq, localNow);
           }
         }
       },
@@ -725,9 +733,31 @@ class ArFpsDuelApp {
 
     const prevLocalAlive = this.hudState.localAlive;
     const prevOppAlive = this.hudState.oppAlive;
+    const prevOppHp = this.hudState.oppHp;
     const prevMatchOver = this.hudState.matchOver;
 
     this.hudState = applyStateSyncToHudState(this.hudState, pkt, localId);
+
+    // Safety net: if opponent HP dropped via StateSync (e.g. PKT_HIT_CONFIRM delayed during brief ICE hiccup)
+    // and we fired recently without already rendering a damage popup, synthesize the exact delta damage popup!
+    const syncedOppDmg = prevOppAlive && prevOppHp > this.hudState.oppHp ? prevOppHp - this.hudState.oppHp : 0;
+    if (
+      syncedOppDmg > 0 &&
+      now - this.lastShotMs <= 1100 &&
+      now - this.lastDamagePopLocalMs > 420
+    ) {
+      const inferredZone: HitZone =
+        syncedOppDmg >= 48 ? 'HEAD' : syncedOppDmg <= 20 ? 'LIMB' : 'TORSO';
+      const inferredElim = !this.hudState.oppAlive;
+      this.lastDamagePopLocalMs = now;
+      this.audio.playHitFeedback(inferredZone, inferredElim);
+      this.edgeGlow.triggerShotPulse(inferredZone, false, inferredElim || inferredZone === 'HEAD' ? 270 : 195);
+      this.hitFeedback.triggerHit({
+        damage: syncedOppDmg,
+        zone: inferredZone,
+        isElim: inferredElim,
+      });
+    }
 
     this.oppRespawnEndLocalMs =
       !this.hudState.oppAlive && this.hudState.oppRespawnLeftMs > 0
@@ -857,6 +887,7 @@ class ArFpsDuelApp {
 
   private bindEvents(): void {
     window.addEventListener('resize', () => this.handleResize());
+    window.visualViewport?.addEventListener('resize', () => this.handleResize());
     window.addEventListener('orientationchange', () => setTimeout(() => this.handleResize(), 120));
 
     // Discrete top micro button: Lobby / Exit
@@ -994,8 +1025,8 @@ class ArFpsDuelApp {
   }
 
   private handleResize(): void {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const w = Math.round(window.visualViewport?.width ?? window.innerWidth);
+    const h = Math.round(window.visualViewport?.height ?? window.innerHeight);
     this.weaponScene.resize();
     this.xrayOverlay.resize();
     this.reticleScreenX = w * 0.5;
@@ -1382,8 +1413,9 @@ class ArFpsDuelApp {
         this.hitCount++;
         if (evalRes.hitZone === 'HEAD') {
           this.headshotsCount++;
-          this.showTacticalToast('TESTA!', 'hype', 650);
+          this.showTacticalToast(`TESTA -${evalRes.damage}`, 'hype', 750);
         }
+        this.lastDamagePopLocalMs = now;
         this.hitFeedback.triggerHit({
           damage: evalRes.damage,
           zone: evalRes.hitZone,
@@ -1421,6 +1453,9 @@ class ArFpsDuelApp {
 
     // 1. Cover blocked (true physical cover occlusion) -> clear amber feedback, never damages opponent
     if (evalRes.hitZone === 'COVER_BLOCKED') {
+      if (this.transport.isHost()) {
+        this.matchAuthority.recordNonHitShot(this.transport.getLocalPeerId(), weaponId, seq, now);
+      }
       this.blockedCount++;
       this.audio.playHitFeedback('COVER_BLOCKED');
       this.edgeGlow.triggerShotPulse('COVER_BLOCKED', false);
@@ -1534,6 +1569,9 @@ class ArFpsDuelApp {
     }
 
     // 3. Open-space MISS -> clean subtle pulse + action sync packet
+    if (this.transport.isHost()) {
+      this.matchAuthority.recordNonHitShot(this.transport.getLocalPeerId(), weaponId, seq, now);
+    }
     this.edgeGlow.triggerShotPulse('MISS', false);
     this.lastShotReason = evalRes.reason;
     this.transport.sendShotEventDual(
@@ -1625,9 +1663,26 @@ class ArFpsDuelApp {
     }
   }
 
+  private rememberHitConfirmKey(key: string): boolean {
+    if (this.seenHitConfirmKeys.has(key)) return true;
+    this.seenHitConfirmKeys.add(key);
+    this.seenHitConfirmOrder.push(key);
+    if (this.seenHitConfirmOrder.length > 160) {
+      const oldest = this.seenHitConfirmOrder.shift()!;
+      this.seenHitConfirmKeys.delete(oldest);
+    }
+    return false;
+  }
+
   private handleHitConfirmPacket(pkt: HitConfirmPacket): void {
     const localId = this.transport.getLocalPeerId();
     const now = performance.now();
+
+    // Deduplicate Dual-Send PKT_HIT_CONFIRM (Unreliable + Reliable) for shot confirmations & lifecycle events
+    const confirmDedupKey = `${pkt.shooterId}:${pkt.victimId}:${pkt.shotSeq}:${pkt.resMode}:${pkt.serverTs}`;
+    if (this.rememberHitConfirmKey(confirmDedupKey)) {
+      return;
+    }
 
     // Immediate ClockSync resync trigger if Host detected mobile OS clock drift!
     if ((pkt.matchFlags & HIT_FLAG_RESYNC_CLOCK) !== 0 || pkt.resMode === RES_MODE_RESYNC_REQUIRED) {
@@ -1732,6 +1787,7 @@ class ArFpsDuelApp {
     if (pkt.shooterId === localId) {
       this.hitCount++;
       this.oppInvulnEndLocalMs = 0;
+      this.lastDamagePopLocalMs = now;
       if (zone === 'HEAD') this.headshotsCount++;
 
       this.audio.playHitFeedback(zone, isElim);
@@ -1750,16 +1806,18 @@ class ArFpsDuelApp {
           this.lastOppRespawnUiSec = -1;
         }
         if (this.currentKillStreak >= 4) {
-          this.showTacticalToast('UNSTOPPABLE!', 'hype', 1200);
+          this.showTacticalToast(`UNSTOPPABLE! -${pkt.dmg}`, 'hype', 1200);
         } else if (this.currentKillStreak === 3) {
-          this.showTacticalToast('SERIE 3×', 'hype', 1100);
+          this.showTacticalToast(`SERIE 3× • -${pkt.dmg}`, 'hype', 1100);
         } else if (this.currentKillStreak === 2) {
-          this.showTacticalToast('SERIE 2×', 'hype', 1000);
+          this.showTacticalToast(`SERIE 2× • -${pkt.dmg}`, 'hype', 1000);
         } else if (zone === 'HEAD') {
-          this.showTacticalToast('TESTA • KO!', 'hype', 950);
+          this.showTacticalToast(`TESTA • KO -${pkt.dmg}`, 'hype', 950);
+        } else {
+          this.showTacticalToast(`KO • -${pkt.dmg}`, 'hype', 850);
         }
       } else if (zone === 'HEAD') {
-        this.showTacticalToast('TESTA!', 'hype', 650);
+        this.showTacticalToast(`TESTA -${pkt.dmg}`, 'hype', 750);
       }
 
       if (isMatchOver) {

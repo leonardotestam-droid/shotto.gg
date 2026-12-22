@@ -780,4 +780,58 @@ describe('Piazzetta Regression Gate — All 7 Real-World Field Guarantees', () =
     expect(createOfferSpy).toHaveBeenCalledWith({ iceRestart: true });
     expect(setLocalDescriptionSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('Test 8 (Guaranteed Damage Feedback): ClockSync jitter & mixed MISS/HIT magazines NEVER falsely drop Guest damage', () => {
+    const auth = new MatchAuthority({ maxHp: 500 });
+    auth.registerPlayer(1, 'ALPHA', 1000);
+    auth.registerPlayer(2, 'BRAVO', 1000);
+
+    // 1. Guest fires 2 rapid legal pistol shots (150ms real interval), but a -35ms ClockSync nudge makes
+    //    clientShotTs delta only 115ms (< old 123.25ms threshold!) -> MUST still accept and report 28 dmg!
+    const s1 = auth.processShotEvent(
+      makeShot({ shooterId: 2, cand1Id: 1, shotSeq: 1, weaponId: 1, clientShotTs: 2000 }),
+      2012,
+    );
+    expect(s1.accepted).toBe(true);
+    expect(s1.confirmPacket!.dmg).toBe(28);
+
+    const s2 = auth.processShotEvent(
+      makeShot({ shooterId: 2, cand1Id: 1, shotSeq: 2, weaponId: 1, clientShotTs: 2115 }),
+      2162, // 150ms later on Host wall clock!
+    );
+    expect(s2.accepted).toBe(true);
+    expect(s2.confirmPacket!.dmg).toBe(28);
+
+    // 2. Guest fires 5 MISS shots (tracked via recordNonHitShot), 5 more HITs (= 12 rounds total),
+    //    reloads for 950ms, then hits again -> magazine stays 100% in sync with zero silent rejections!
+    let t = 2350;
+    for (let i = 3; i <= 7; i++) {
+      auth.recordNonHitShot(2, 1, i, t);
+      t += 160;
+    }
+    for (let i = 8; i <= 12; i++) {
+      const hit = auth.processShotEvent(
+        makeShot({ shooterId: 2, cand1Id: 1, shotSeq: i, weaponId: 1, clientShotTs: t }),
+        t + 10,
+      );
+      expect(hit.accepted).toBe(true);
+      expect(hit.confirmPacket!.dmg).toBe(28);
+      t += 165;
+    }
+    // After 12 rounds, Guest reloads (~950ms) and fires shot 13 -> accepted cleanly!
+    t += 960;
+    const afterReload = auth.processShotEvent(
+      makeShot({
+        shooterId: 2,
+        cand1Id: 1,
+        shotSeq: 13,
+        weaponId: 1,
+        hitZoneId: HIT_ZONE_TO_ID.HEAD,
+        clientShotTs: t,
+      }),
+      t + 10,
+    );
+    expect(afterReload.accepted).toBe(true);
+    expect(afterReload.confirmPacket!.dmg).toBe(56);
+  });
 });

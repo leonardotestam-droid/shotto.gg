@@ -60,14 +60,14 @@ export function resolveDamagePopKind(zone: HitZone): DamagePopKind | null {
  * pistol shots fan out cleanly around the reticle and never overlap into an unreadable pile.
  */
 const STAGGER_SLOTS: ReadonlyArray<readonly [number, number, number, number]> = [
-  [18, -22, 34, -92],
-  [-22, -24, -38, -96],
-  [28, -10, 46, -84],
-  [-28, -12, -46, -86],
-  [8, -32, 16, -108],
-  [-12, -32, -20, -104],
-  [34, -26, 52, -98],
-  [-34, -26, -52, -98],
+  [18, -20, 22, -62],
+  [-20, -22, -24, -64],
+  [24, -12, 28, -54],
+  [-24, -14, -28, -56],
+  [10, -28, 12, -70],
+  [-12, -28, -14, -68],
+  [26, -24, 30, -64],
+  [-26, -24, -30, -64],
 ];
 
 const HEADSHOT_SVG =
@@ -384,8 +384,8 @@ export class HitFeedbackController {
         scale = baseScale;
       }
 
-      // Crisp visibility hang-time, smooth fade in last 30%
-      const opacity = norm < 0.68 ? 1 : Math.max(0, 1 - (norm - 0.68) / 0.32);
+      // Crisp visibility hang-time (74% full opacity), smooth fade in last 26%
+      const opacity = norm < 0.74 ? 1 : Math.max(0, 1 - (norm - 0.74) / 0.26);
 
       pop.currentX = pop.baseX + dx + shakeX;
       pop.currentY = pop.baseY + dy;
@@ -546,25 +546,25 @@ export class HitFeedbackController {
     slot.isElim = isElim;
     slot.damage = damage;
     slot.age = 0;
-    slot.duration = isHead ? 0.72 : kind === 'limb' ? 0.5 : 0.56;
+    slot.duration = isHead ? 0.84 : kind === 'limb' ? 0.72 : 0.78;
     // Headshots pop slightly higher and straighter above the crosshair for immediate critical legibility
     slot.baseX = anchorX + (isHead ? stagger[0] * 0.55 : stagger[0]);
     slot.baseY = anchorY + (isHead ? stagger[1] - 12 : stagger[1]);
-    slot.vx = isHead ? stagger[2] * 0.5 : stagger[2];
-    slot.vy = isHead ? -118 : stagger[3];
-    slot.gravity = isHead ? 155 : 195;
+    slot.vx = isHead ? stagger[2] * 0.45 : stagger[2];
+    slot.vy = isHead ? -76 : stagger[3];
+    slot.gravity = isHead ? 88 : 110;
     slot.shakeAmp = isHead ? 5.5 : 0;
     slot.currentX = slot.baseX;
     slot.currentY = slot.baseY;
-    slot.currentScale = 0.45;
+    slot.currentScale = 0.48;
     slot.currentOpacity = 1;
 
     if (slot.el && slot.numEl && slot.badgeEl) {
       slot.el.className = `dmg-pop dmg-pop--${kind}${isElim ? ' dmg-pop--elim' : ''}`;
-      slot.numEl.textContent = String(damage);
+      slot.numEl.textContent = `-${damage}`;
       slot.badgeEl.style.display = isHead ? 'inline-flex' : 'none';
       slot.el.style.opacity = '1';
-      slot.el.style.transform = `translate3d(${slot.baseX.toFixed(1)}px, ${slot.baseY.toFixed(1)}px, 0) translate(-50%, -50%) scale(0.45)`;
+      slot.el.style.transform = `translate3d(${slot.baseX.toFixed(1)}px, ${slot.baseY.toFixed(1)}px, 0) translate(-50%, -50%) scale(0.48)`;
     }
   }
 

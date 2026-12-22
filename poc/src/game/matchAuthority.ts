@@ -84,6 +84,7 @@ export interface PlayerMatchState {
   reloadingUntilMs: number;
   wasReloading: boolean;
   lastShotTsMs: number;
+  lastShotHostRecvMs: number;
   antiCheatViolations: number;
   rewindHistory: PlayerRewindSnapshot[];
 }
@@ -162,6 +163,7 @@ export class MatchAuthority {
       reloadingUntilMs: 0,
       wasReloading: false,
       lastShotTsMs: -10000,
+      lastShotHostRecvMs: -10000,
       antiCheatViolations: 0,
       rewindHistory: [
         {
@@ -242,6 +244,35 @@ export class MatchAuthority {
       pitchDeg,
       crouching: (postureFlags & POSTURE_FLAG_CROUCHING) !== 0,
     });
+  }
+
+  /**
+   * Tracks a MISS or COVER_BLOCKED shot on Host so the shooter's authoritative magazine
+   * stays 100% in sync with the client (prevents false "Munizioni esaurite" rejections!).
+   */
+  public recordNonHitShot(peerId: number, weaponId: number, shotSeq: number, nowMs: number): void {
+    const dedupKey = `miss:${peerId}:${shotSeq}`;
+    if (this.processedShots.has(dedupKey)) return;
+    this.rememberProcessedShot(dedupKey);
+
+    const p = this.players.get(peerId);
+    if (!p || !p.alive) return;
+    p.spawnInvulnUntilMs = 0;
+
+    const spec = WEAPON_SPECS_BY_ID[weaponId];
+    if (!spec || spec.loadout === 'hands') return;
+    p.activeWeaponId = spec.id;
+
+    if (p.reloadingUntilMs > 0 && nowMs >= p.reloadingUntilMs) {
+      p.ammoByWeapon[spec.id] = spec.maxAmmo;
+      p.reloadingUntilMs = 0;
+    }
+    const cur = p.ammoByWeapon[spec.id] ?? spec.maxAmmo;
+    const next = cur <= 0 ? Math.max(0, spec.maxAmmo - 1) : cur - 1;
+    p.ammoByWeapon[spec.id] = next;
+    if (next === 0) {
+      p.reloadingUntilMs = nowMs + spec.reloadMs;
+    }
   }
 
   /** Records explicit reload trigger (for Host's own local player or synced reload). */
@@ -346,9 +377,15 @@ export class MatchAuthority {
     }
 
     const prevShotTsMs = shooter.lastShotTsMs;
+    const prevHostRecvMs = shooter.lastShotHostRecvMs;
     if (!isRetroactive) {
-      const minIntervalMs = spec.cooldownMs * 0.85;
-      if (pkt.clientShotTs - prevShotTsMs < minIntervalMs) {
+      // Allow 35% margin + max(clientDelta, hostRecvDelta) so normal ClockSync offset nudges (-25..50ms)
+      // NEVER falsely reject rapid legitimate taps on Guest while still blocking macro/auto-clickers!
+      const minIntervalMs = spec.cooldownMs * 0.65;
+      const clientDeltaMs = pkt.clientShotTs - prevShotTsMs;
+      const hostDeltaMs = hostNowMs - prevHostRecvMs;
+      const effectiveIntervalMs = Math.max(clientDeltaMs, hostDeltaMs);
+      if (effectiveIntervalMs < minIntervalMs) {
         shooter.antiCheatViolations++;
         return this.rejectShot(
           shooter,
@@ -356,7 +393,7 @@ export class MatchAuthority {
           pkt,
           hostNowMs,
           RES_MODE_REJECTED_ANTICHEAT,
-          `Rate-limit violato (${Math.round(pkt.clientShotTs - prevShotTsMs)}ms < ${Math.round(minIntervalMs)}ms)`,
+          `Rate-limit violato (${Math.round(effectiveIntervalMs)}ms < ${Math.round(minIntervalMs)}ms)`,
         );
       }
     }
@@ -428,6 +465,7 @@ export class MatchAuthority {
     // Commit shooter fire-rate & ammo ONLY once all validation gates pass!
     if (!isRetroactive) {
       shooter.lastShotTsMs = pkt.clientShotTs;
+      shooter.lastShotHostRecvMs = hostNowMs;
     }
     if (spec.loadout !== 'hands') {
       shooter.ammoByWeapon[spec.id] = nextAmmo;
@@ -600,6 +638,7 @@ export class MatchAuthority {
       p.reloadingUntilMs = 0;
       p.wasReloading = false;
       p.lastShotTsMs = -10000;
+      p.lastShotHostRecvMs = -10000;
       p.ammoByWeapon[0] = WEAPON_SPECS_BY_ID[0].maxAmmo;
       p.ammoByWeapon[1] = WEAPON_SPECS_BY_ID[1].maxAmmo;
       p.ammoByWeapon[2] = WEAPON_SPECS_BY_ID[2].maxAmmo;
